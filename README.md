@@ -310,7 +310,12 @@ playing a track from Otherman, the frame rate the window showed, averaged over 2
 | --- | --- |
 | maplibre-native-ffi on Metal, frames shared (`main` before the move) | 100.7 (93–108) |
 | mln-rs, waiting for the GPU after each frame | 60.7 (53–65) |
-| mln-rs, frames ordered on the queue (now) | 100.8 (89–109) |
+| mln-rs, frames ordered on the queue, mln-rs's default tile LOD | 100.8 (89–109) |
+| mln-rs, as above with the app's tile LOD (now) | 202.2 (174–214), 193.0 (151–212) |
+
+The display runs at 120 Hz, so above that these count frames the window drew rather than
+ones that reached the screen. The last row is the `lod_zoom_tolerance` of 0 described in
+[Tile prefetching](#tile-prefetching).
 
 Some details that cost time to find:
 
@@ -483,7 +488,9 @@ showed, averaged over 20 s:
 | 0 (the app's) | 124.1, 123.4 |
 
 The display runs at 60 Hz, so above 60 these count frames the window drew rather than ones
-that reached the screen. `lod_zoom_shift` is left at mln-rs's default.
+that reached the screen. On a MacBook Pro's built-in display the same change took the
+window from about 100 fps to about 200; see [Shared frames](#shared-frames).
+`lod_zoom_shift` is left at mln-rs's default.
 
 
 ### Differences from the web demo
@@ -753,8 +760,8 @@ flight and resumes on `moveend`.
 ### Frame cost
 
 Measured on a MacBook Pro's built-in display in release, full screen with a track playing
-and the band animation running every frame: **about 100 fps**, with frames shared — see
-[Shared frames](#shared-frames).
+and the band animation running every frame: **about 200 fps**, with frames shared, above
+the display's 120 Hz — see [Shared frames](#shared-frames).
 
 
 ## Tests
