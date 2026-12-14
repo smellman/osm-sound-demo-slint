@@ -338,9 +338,19 @@ Some details that cost time to find:
   for: the map never draws into a replaced texture again, and the window keeps its own
   reference to the one on screen.
 
-Linux has not been run since the move to mln-rs. With maplibre-native-ffi the map rendered
-on a Vulkan device of its own and the window imported its images, and at 1920x1200 on an
-AMD RENOIR integrated GPU that showed 74–80 fps against 46–48 for read-back frames.
+On Linux the window's device is Vulkan. On an AMD Barcelo integrated GPU (RADV) under
+Hyprland, full screen at 1920x1200 on AC power, playing a track from Otherman, the frame
+rate the window showed, averaged over 20 s:
+
+| Build | fps |
+| --- | --- |
+| mln-rs, frames shared | 39.9 (31–51), 39.4 (31–52) |
+| mln-rs, frames read back (`OSM_SOUND_DEMO_READBACK=1`) | 22.2 (20–27), 22.1 (19–26) |
+
+Two runs of each, counted from a few seconds after pressing ▶. With
+maplibre-native-ffi the map rendered on a Vulkan device of its own and the window imported
+its images, and at 1920x1200 on an AMD RENOIR integrated GPU that showed 74–80 fps against
+46–48 for read-back frames.
 
 ### Rendering backend
 
