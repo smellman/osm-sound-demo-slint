@@ -527,8 +527,6 @@ impl MapLibre {
     pub fn attach_window(&self, window: &slint::Window) {
         #[cfg(shared_frames)]
         {
-            use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
-
             let inbox = Arc::clone(&self.inbox);
             let drawn = Arc::clone(&self.inbox);
             super::shared::Bridge::attach(
@@ -538,20 +536,19 @@ impl MapLibre {
                 // By now Slint has reconfigured the surface for the new size.
                 move || drawn.resume(),
             );
-            let inbox = Arc::clone(&self.inbox);
-            window.on_winit_window_event(move |_, event| {
-                if matches!(
-                    event,
-                    winit::event::WindowEvent::Resized(_)
-                        | winit::event::WindowEvent::ScaleFactorChanged { .. }
-                ) {
-                    inbox.pause();
-                }
-                EventResult::Propagate
-            });
         }
         #[cfg(not(shared_frames))]
         let _ = window;
+    }
+
+    /// What the window's winit event filter calls on `Resized` and
+    /// `ScaleFactorChanged`: it keeps the map off the shared device until Slint
+    /// has drawn the window at its new size. Slint keeps a single filter a
+    /// window, so the app owns it; see `filter_window_events` in `app.rs`.
+    #[cfg(shared_frames)]
+    pub fn pause_for_resize(&self) -> impl Fn() + 'static {
+        let inbox = Arc::clone(&self.inbox);
+        move || inbox.pause()
     }
 
     /// The image to show for a shared frame, or `None` if it cannot be shown,

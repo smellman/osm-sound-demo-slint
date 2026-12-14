@@ -282,9 +282,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let ui = AppWindow::new()?;
     // Full screen by default; `OSM_SOUND_DEMO_WINDOWED` is for running it
     // alongside other work.
-    if std::env::var_os("OSM_SOUND_DEMO_WINDOWED").is_some() {
-        ui.set_windowed(true);
-    }
+    let full_screen = std::env::var_os("OSM_SOUND_DEMO_WINDOWED").is_none();
+    // On Linux it is asked of winit once the window exists, not through
+    // Slint; see `filter_window_events`.
+    ui.window()
+        .set_fullscreen(full_screen && !cfg!(target_os = "linux"));
     // A finished frame runs the tick at once rather than waiting for the timer,
     // so the frame rate is set by how fast frames are drawn and the display
     // shows them, not by the timer's 16 ms.
@@ -295,6 +297,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     map.borrow().attach_window(ui.window());
+    #[cfg(shared_frames)]
+    filter_window_events(&ui, full_screen, map.borrow().pause_for_resize());
     let (audio, analyzer) = AudioPlayer::new().map_err(|e| format!("audio device: {e}"))?;
 
     let now = Instant::now();
@@ -1357,6 +1361,44 @@ fn map_device_settings() -> slint::wgpu_30::WGPUSettings {
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
 fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     Ok(false)
+}
+
+/// The window's winit event filter. Slint keeps one a window, so everything
+/// the app needs from winit's events goes through here.
+///
+/// - `pause_map` on a resize: the map stays off the shared device meanwhile,
+///   see "Shared frames" in the README.
+/// - On Linux, full screen is asked of winit directly at the window's first
+///   resize, with Slint's `full-screen` left false. Asked through Slint, it
+///   never happens under Hyprland: the compositor answers the window's first
+///   commit, and then its mapping, with configures that are not full screen
+///   yet; winit reports each as the window's state, Slint writes that back
+///   into `full-screen` and asks to leave full screen, and the compositor acts
+///   on that after it has made the window full screen. With the property
+///   false all along, Slint has nothing to take back, and it sets the property
+///   itself once the compositor reports the window full screen.
+#[cfg(shared_frames)]
+fn filter_window_events(ui: &AppWindow, full_screen: bool, pause_map: impl Fn() + 'static) {
+    use slint::winit_030::winit::window::Fullscreen;
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+
+    let mut ask_full_screen = cfg!(target_os = "linux") && full_screen;
+    ui.window().on_winit_window_event(move |window, event| {
+        if !matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            return EventResult::Propagate;
+        }
+        pause_map();
+        if ask_full_screen {
+            ask_full_screen = false;
+            window.with_winit_window(|window| {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            });
+        }
+        EventResult::Propagate
+    });
 }
 
 fn connect_tick(ui: &AppWindow, state: &Rc<RefCell<State>>) {
