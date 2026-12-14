@@ -137,27 +137,33 @@ fn prefetch_zoom_delta() -> Option<u8> {
 
 /// How far a tile's zoom may be from the one its size on screen calls for.
 ///
-/// The map's default picks coarser tiles the further they are from the
-/// camera. Drawing every visible tile at the camera's zoom instead fills the
-/// ground up to the horizon with z16 tiles at the pitch this app sits at:
-/// about a third of the frame rate goes on detail too far away to read, and it
-/// shows as noise along the horizon.
+/// At 0 every tile loads at the zoom its size on screen calls for, so tiles
+/// get coarser the further they are from the camera. mln-rs's own default,
+/// 2.5, keeps tiles at the camera's zoom much further out: at the pitch this
+/// app sits at that fills the ground up to the horizon with buildings too far
+/// away to read, and on an AMD Barcelo at 1920x1200 the window showed about
+/// 40 fps playing against about 120 at 0. The buildings stop short of the
+/// horizon at 0, as they did with maplibre-native-ffi's distance LOD.
 ///
-/// `OSM_SOUND_DEMO_TILE_LOD=default` keeps every tile at the camera's zoom,
-/// which is how to A/B it; `None` leaves the map's own tolerance alone.
-fn lod_zoom_tolerance() -> Option<f64> {
-    static TOLERANCE: OnceLock<Option<f64>> = OnceLock::new();
+/// `OSM_SOUND_DEMO_TILE_LOD` overrides it with a number, or with `default`,
+/// which keeps every tile at the camera's zoom; that is how to A/B it.
+fn lod_zoom_tolerance() -> f64 {
+    static TOLERANCE: OnceLock<f64> = OnceLock::new();
     *TOLERANCE.get_or_init(|| {
         match std::env::var("OSM_SOUND_DEMO_TILE_LOD")
             .ok()
             .as_deref()
             .map(str::trim)
         {
-            Some("default") => Some(f64::from(u8::MAX)),
-            _ => None,
+            Some("default") => f64::from(u8::MAX),
+            Some(value) => value.parse().unwrap_or(LOD_ZOOM_TOLERANCE),
+            None => LOD_ZOOM_TOLERANCE,
         }
     })
 }
+
+/// See [`lod_zoom_tolerance`].
+const LOD_ZOOM_TOLERANCE: f64 = 0.0;
 
 /// The pitch the map opens at, matching the web demo.
 const DEFAULT_PITCH: f64 = 70.0;
@@ -1660,7 +1666,7 @@ impl Engine {
         }
         map.set_tile_options(&TileOptions {
             prefetch_zoom_delta: prefetch_zoom_delta(),
-            lod_zoom_tolerance: lod_zoom_tolerance(),
+            lod_zoom_tolerance: Some(lod_zoom_tolerance()),
             ..Default::default()
         });
         set_style(&mut map, self.style_url.as_deref());

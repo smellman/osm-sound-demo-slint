@@ -162,7 +162,7 @@ Gamepads do not work: `gilrs` has no Android backend, as it had none for iOS.
 | `OSM_SOUND_DEMO_HOME` | `lon,lat` for Locate Me, answering without the network. Longitude first, as MapLibre and GeoJSON order a position |
 | `OSM_SOUND_DEMO_INPUT` | VJ mode's input device, matched on a substring of its name |
 | `OSM_SOUND_DEMO_MUSIC` | The directory Local Music reads, instead of `~/Music`. On macOS Local Music is off unless this is set |
-| `OSM_SOUND_DEMO_TILE_LOD` | `default` draws every tile at the camera's zoom, in place of the map's distance-based LOD, to A/B what that buys — see [Frame rate](#frame-rate) |
+| `OSM_SOUND_DEMO_TILE_LOD` | The map's `lod_zoom_tolerance`, in place of the app's 0; `default` draws every tile at the camera's zoom. To A/B what the LOD buys — see [Frame rate](#frame-rate) |
 | `OSM_SOUND_DEMO_PREFETCH` | Override the map's `prefetch_zoom_delta`; `0` turns prefetching off. Unset by default — see [Tile prefetching](#tile-prefetching) |
 | `OSM_SOUND_DEMO_FPS` | Print `shown` and `rendered` frame rates to stderr every second. A gap between them means frames are being dropped at the channel; no gap means the render thread is the limit |
 | `OSM_SOUND_DEMO_RENDERER_TESTS` | Run the opt-in renderer tests, which need a GPU and the network |
@@ -344,13 +344,14 @@ rate the window showed, averaged over 20 s:
 
 | Build | fps |
 | --- | --- |
-| mln-rs, frames shared | 39.9 (31–51), 39.4 (31–52) |
-| mln-rs, frames read back (`OSM_SOUND_DEMO_READBACK=1`) | 22.2 (20–27), 22.1 (19–26) |
+| maplibre-native-ffi on Vulkan, frames shared (`main` before the move) | 57.5 (55–61), 58.1 (56–61) |
+| mln-rs, frames shared | 125.4 (109–140) |
+| mln-rs, frames read back (`OSM_SOUND_DEMO_READBACK=1`) | 44.6 (39–49) |
 
-Two runs of each, counted from a few seconds after pressing ▶. With
-maplibre-native-ffi the map rendered on a Vulkan device of its own and the window imported
-its images, and at 1920x1200 on an AMD RENOIR integrated GPU that showed 74–80 fps against
-46–48 for read-back frames.
+Counted from a few seconds after pressing ▶. The display runs at 60 Hz, and the FFI build
+stops there; mln-rs's frames are counted as the window draws them, above what reaches the
+screen. With mln-rs's default tile LOD the shared frames came to about 40 fps and the
+read-back ones to 22; see [Tile prefetching](#tile-prefetching) for the setting.
 
 ### Rendering backend
 
@@ -393,9 +394,10 @@ zoom. At a pitch of 70° that fills the ground with z16 tiles right up to the ho
 where they are too small to read and show as noise; on OpenGL at 960x640 a frame took
 31 ms at 70° against 10 ms at 45°. Drawing coarser tiles further away fixes that, and the
 foreground is identical either way — only the horizon changes, and reads better for it. The
-FFI build asked for it with `TileLodMode::Distance`; mln-rs does it by default, through
-`lod_zoom_tolerance`. `OSM_SOUND_DEMO_TILE_LOD=default` raises the tolerance so far that
-every tile stays at the camera's zoom, for comparison. Camera + 16 bands, with the FFI:
+FFI build asked for it with `TileLodMode::Distance`; on mln-rs it is `lod_zoom_tolerance`,
+which the app sets to 0 (see below). `OSM_SOUND_DEMO_TILE_LOD=default` raises the tolerance
+so far that every tile stays at the camera's zoom, for comparison. Camera + 16 bands, with
+the FFI:
 
 | Render size | `opengl` default | `opengl` distance | `vulkan` default | `vulkan` distance |
 | --- | --- | --- | --- | --- |
@@ -465,8 +467,23 @@ floods the connection and starves the tiles actually being looked at. mln-rs's d
 not been measured against these.
 
 `set_tile_options` also carries the LOD controls, `lod_zoom_tolerance` and
-`lod_zoom_shift`. Both are left at mln-rs's defaults unless `OSM_SOUND_DEMO_TILE_LOD` says
-otherwise.
+`lod_zoom_shift`. The tolerance is how many zoom levels a tile may be from the one its size
+on screen calls for before the map loads it at another. mln-rs's default, 2.5, keeps tiles
+at the camera's zoom far towards the horizon, which at this app's pitch puts buildings up to
+the horizon and costs most of the frame rate; the app sets 0, so tiles get coarser with
+distance as they did with the FFI's distance LOD, and the buildings stop short of the
+horizon. On an AMD Barcelo integrated GPU, full screen at 1920x1200 and playing, the window
+showed, averaged over 20 s:
+
+| `lod_zoom_tolerance` | fps |
+| --- | --- |
+| 2.5 (mln-rs's default) | 39.5 |
+| 1 | 99.7 |
+| 0.5 | 116.7 |
+| 0 (the app's) | 124.1, 123.4 |
+
+The display runs at 60 Hz, so above 60 these count frames the window drew rather than ones
+that reached the screen. `lod_zoom_shift` is left at mln-rs's default.
 
 
 ### Differences from the web demo
