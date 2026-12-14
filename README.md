@@ -131,9 +131,9 @@ missing rather than failing deep inside a build. Set `ANDROID_HOME` if the SDK i
 `~/Library/Android/sdk` — note that is the directory holding `platform-tools` and `ndk`,
 one below the `~/Library/Android` Android Studio shows.
 
-> **Not checked since the move to mln-rs.** The script still takes `BACKEND` and still sets
-> up bindgen, both for the maplibre-native-ffi build; with mln-rs the backend is wgpu's
-> choice and `BACKEND` changes nothing.
+The map renders through wgpu, which picks the graphics API on the device. Slint does not
+draw the window with wgpu here, so each frame is read back. On a Pixel 7 the map draws and
+plays; its frame rate on mln-rs has not been recorded yet.
 
 `min_sdk_version` is 26 because cpal plays through AAudio and `libaaudio.so` first appears
 in that sysroot. The APK is signed with a development key the script generates into

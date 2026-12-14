@@ -45,6 +45,11 @@ pub fn lookup(url: &str) -> Option<&'static [u8]> {
 /// to the map's own networking. Before the style load sends the first request.
 pub fn install(context: &Context) {
     context.set_resource_provider(|request: ResourceRequest| {
+        // The map cancels requests for tiles it has moved past all the time,
+        // and answering one is refused; nothing is lost.
+        if request.is_cancelled() {
+            return;
+        }
         let answered = match lookup(&request.resource().url) {
             Some(bytes) => request.respond(Response {
                 data: Some(Arc::new(bytes.to_vec())),
@@ -52,11 +57,18 @@ pub fn install(context: &Context) {
             }),
             None => request.pass_through(),
         };
-        // Refused only for a request the map has already cancelled.
-        if let Err(error) = answered {
+        // Refused for a request cancelled since the check above.
+        if let Err(error) = answered
+            && !request_was_cancelled(&error)
+        {
             eprintln!("answering a map request failed: {error}");
         }
     });
+}
+
+/// Whether answering failed only because the map had cancelled the request.
+fn request_was_cancelled(error: &mln_rs::Error) -> bool {
+    error.kind == mln_rs::ErrorKind::InvalidState
 }
 
 /// Decodes `%XX` escapes. A font stack with a space in its name arrives as
