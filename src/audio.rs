@@ -509,6 +509,13 @@ impl AudioPlayer {
     }
 }
 
+/// How long the VJ input waits before reopening a stream that ended.
+const REOPEN_DELAY: Duration = Duration::from_millis(200);
+
+/// How many times in a row the VJ input may fail to open, or close before
+/// it has heard anything, before VJ mode stops listening.
+const REOPEN_ATTEMPTS: u32 = 10;
+
 /// VJ mode: the map follows what an input device hears rather than a track.
 ///
 /// The web demo did this with `getUserMedia`, feeding the live stream into the
@@ -570,7 +577,8 @@ impl AudioPlayer {
                 (device, "default input".to_owned())
             }
         };
-        let microphone = device.default_config()?.open_stream()?;
+        let input = device.default_config()?;
+        let microphone = input.open_stream()?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let spectrum = Arc::clone(&self.spectrum);
@@ -579,13 +587,49 @@ impl AudioPlayer {
             .spawn({
                 let stop = Arc::clone(&stop);
                 move || {
-                    // The same tap the tracks go through, so channel folding
-                    // and the ring buffer behave identically.
-                    let mut tap = Tap::new(microphone, spectrum);
+                    let mut microphone = Some(microphone);
+                    let mut failures = 0;
                     while !stop.load(Ordering::Relaxed) {
-                        if tap.next().is_none() {
-                            break;
+                        // A stream ends at its first error, and on iOS the
+                        // category switch above reports one as the session
+                        // reroutes, often after the stream has opened. So a
+                        // stream that ends while VJ mode is on is reopened.
+                        let microphone = match microphone.take() {
+                            Some(microphone) => microphone,
+                            None => match input.open_stream() {
+                                Ok(microphone) => microphone,
+                                Err(error) => {
+                                    failures += 1;
+                                    if failures == REOPEN_ATTEMPTS {
+                                        eprintln!("VJ mode: reopening the input failed: {error}");
+                                        return;
+                                    }
+                                    std::thread::sleep(REOPEN_DELAY);
+                                    continue;
+                                }
+                            },
+                        };
+                        // The same tap the tracks go through, so channel
+                        // folding and the ring buffer behave identically.
+                        let mut tap = Tap::new(microphone, Arc::clone(&spectrum));
+                        let mut heard = false;
+                        while !stop.load(Ordering::Relaxed) {
+                            if tap.next().is_none() {
+                                break;
+                            }
+                            if !heard {
+                                heard = true;
+                                failures = 0;
+                            }
                         }
+                        if !heard {
+                            failures += 1;
+                            if failures == REOPEN_ATTEMPTS {
+                                eprintln!("VJ mode: the input keeps closing; giving up");
+                                return;
+                            }
+                        }
+                        std::thread::sleep(REOPEN_DELAY);
                     }
                 }
             })?;
