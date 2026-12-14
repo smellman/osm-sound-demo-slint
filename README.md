@@ -2,7 +2,7 @@
 
 A native rebuild of [osm-sound-demo](https://github.com/smellman/osm-sound-demo) — the
 "dancing buildings" OpenStreetMap visualiser — on Rust, with
-[MapLibre Native](https://github.com/maplibre/maplibre-native-ffi) for the map,
+[mln-rs](https://github.com/maplibre/mln-rs), MapLibre's renderer in Rust, for the map,
 [Slint](https://slint.dev/) for the UI and [rodio](https://github.com/RustAudio/rodio)
 for audio. No browser, no Web Audio, no DOM.
 
@@ -12,16 +12,17 @@ press play, and the buildings around you rise and fall with the music.
 ## How to run
 
 ```bash
-cargo run --release --features opengl
+cargo run --release
 ```
 
-A rendering backend has to be named — `opengl`, `vulkan` or `metal`. See
-[Rendering backend](#rendering-backend) for which to pick and why there is no default.
+No feature has to be named. The map renders through wgpu, which picks Metal, Vulkan or
+OpenGL itself; see [Rendering backend](#rendering-backend). The `metal`, `vulkan` and
+`opengl` features are still accepted, and do nothing, so the build scripts that pass them
+keep working.
 
 Debug builds work but render the map at a few frames per second, so use `--release` for
 anything you actually want to look at. The toolchain is pinned by `rust-toolchain.toml`
-and rustup will fetch it on first build; the file says why it once had to match the FFI's
-own toolchain and no longer does.
+and rustup will fetch it on first build; mln-rs needs Rust 1.98 or later.
 
 To read the map's tiles from disk rather than from tile.openstreetmap.jp, fetch the
 archives first:
@@ -37,9 +38,9 @@ newer planet. Without the archives the map reads them from the server, as before
 
 ### Prerequisites
 
-`maplibre-native-ffi` downloads a prebuilt native artifact rather than building MapLibre
-Native from source, so there is no C++ toolchain to set up and a clean build takes about a
-minute. What is still needed is the system libraries the Rust crates link against. On
+mln-rs is Rust, compiled from source with the rest of the app, so there is no native
+artifact to download and no C++ toolchain to set up. A clean release build takes a few
+minutes. What is still needed is the system libraries the Rust crates link against. On
 Debian and Raspberry Pi OS:
 
 ```bash
@@ -53,37 +54,27 @@ sudo apt install libfontconfig-dev libasound2-dev libudev-dev libssl-dev
 | `libudev-dev` | `gilrs`, to enumerate gamepads |
 | `libssl-dev` | OpenSSL, pulled in through `ureq`'s `native-tls` |
 
-That is the list a Raspberry Pi OS image needed in practice. It used to include `clang` and
-`libclang-dev` for `bindgen`, which the FFI crate ran at build time; the crates.io release
-ships its bindings pre-generated, so nothing on a Linux build runs `bindgen` any more.
+That is the list a Raspberry Pi OS image needed in practice with the earlier
+maplibre-native-ffi build. It has not been checked again since the move to mln-rs.
 
 ### iOS
 
-The `metal` feature builds for iOS, following Slint's
+The app builds for iOS following Slint's
 [iOS guide](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/ios/). The
 simulator needs nothing beyond the target:
 
 ```bash
-cargo build --release --features metal --target=aarch64-apple-ios-sim
+cargo build --release --target=aarch64-apple-ios-sim
 ```
 
-The device builds the same way, with `--target=aarch64-apple-ios`: `maplibre-native-ffi`
-publishes a prebuilt artifact for both triples, and the crate pins it by version and
-checksum.
+The device builds the same way, with `--target=aarch64-apple-ios`; mln-rs is compiled for
+whichever triple is being built.
 
-To link a native library built from source instead — to try a patch to MapLibre Native,
-say — check out the [maplibre-native-ffi](https://github.com/maplibre/maplibre-native-ffi)
-tag matching the version in `Cargo.toml` (`v0.202610.3` at the time of writing), build its
-`ios-arm64-metal` preset, and name the install prefix in `MAPLIBRE_NATIVE_FFI_LOCAL_BUILD`
-(an absolute path). The crate's build script checks that the prefix was built for the
-target and backend being built. A prefix from a different tag is how the C API and the
-Rust crate drift apart.
+> **Not checked since the move to mln-rs.** Everything in this section was last run with
+> the maplibre-native-ffi build.
 
 The deployment target, iOS 15.0, comes from `.cargo/config.toml` and has to match
-`deploymentTarget` in `project.yml`. Rust's default for the triple predates
-`___chkstk_darwin`'s arrival in libSystem, which the native archive calls, so without it
-the link fails on an undefined symbol. The archive itself is built for 14.3, but Xcode 27
-refuses anything below 15.0 for the app.
+`deploymentTarget` in `project.yml`: Xcode 27 refuses anything below 15.0 for the app.
 
 Built with the iOS 27 SDK, an app has to adopt the scene life cycle or UIKit stops it at
 launch. `project.yml` declares a single scene with no delegate, which is all it takes:
@@ -131,27 +122,17 @@ One script does the whole thing:
 ```bash
 ./build_for_android.sh                 # arm64-v8a, what a phone runs
 ABI=x86_64 ./build_for_android.sh      # what an emulator on an Intel host wants
-BACKEND=vulkan ./build_for_android.sh  # the map on Vulkan rather than OpenGL
 adb install -r target/release/apk/OSMSoundDemo.apk
 ```
 
-It needs the Android SDK and NDK, plus `cargo-apk`; it checks for each and says what is missing rather than failing deep inside a build. Set
-`ANDROID_HOME` if the SDK is not at `~/Library/Android/sdk` — note that is the directory
-holding `platform-tools` and `ndk`, one below the `~/Library/Android` Android Studio shows.
+It needs the Android SDK and NDK, plus `cargo-apk`; it checks for each and says what is
+missing rather than failing deep inside a build. Set `ANDROID_HOME` if the SDK is not at
+`~/Library/Android/sdk` — note that is the directory holding `platform-tools` and `ndk`,
+one below the `~/Library/Android` Android Studio shows.
 
-Two things the script settles that are easy to trip over:
-
-**The native library is downloaded**, as everywhere else. It used to be built from source,
-because the published `android-arm64` artifact was a floating snapshot of upstream's latest
-commit while the binding came from the commit `Cargo.lock` pinned, and the two drifted
-apart — the snapshot once renamed `MLN_LOG_EVENT_OPENGL` to `MLN_LOG_EVENT_GRAPHICS_BACKEND`
-under a binding that still asked for the old name. The binding now comes from crates.io and
-pins its artifact by version and checksum, so that cannot happen.
-
-**bindgen has to be told the triple separately.** `cargo-apk` sets a bare `clang` as the C
-compiler and passes the API version in `CFLAGS`, which bindgen does not read; the NDK's
-`sys/cdefs.h` then refuses the unversioned target outright. `BINDGEN_EXTRA_CLANG_ARGS_*`
-carries it.
+> **Not checked since the move to mln-rs.** The script still takes `BACKEND` and still sets
+> up bindgen, both for the maplibre-native-ffi build; with mln-rs the backend is wgpu's
+> choice and `BACKEND` changes nothing.
 
 `min_sdk_version` is 26 because cpal plays through AAudio and `libaaudio.so` first appears
 in that sysroot. The APK is signed with a development key the script generates into
@@ -161,13 +142,12 @@ The app is a `cdylib` here rather than a binary — an android-activity app has 
 platform loads a shared library and calls `android_main` — which is why `src/lib.rs` holds
 everything and `src/main.rs` is a thin desktop wrapper.
 
-Two things differ from the other platforms at runtime. **MapLibre Native's own requests are
-answered by this app** (`src/map/fetch.rs`), because Android has no certificate store a C++
-library can read: verification goes out to Java through a class `cargo-apk` cannot compile,
-and every HTTPS request fails with "failed to call native verifier". Serving the requests
-through the `ureq` this app already uses avoids both that and a move to Gradle. **The system
-bar insets are measured here too**, from the activity's content rect, because Slint reads
-them through a Java helper that is not in the APK for the same reason.
+Two things differ from the other platforms at runtime. **mln-rs makes its requests through
+Java's `HttpURLConnection`**, so it does nothing until `android_main` has handed it the JVM
+and the activity with `storage::android::init`; without that the style never loads and the
+map stays black. **The system bar insets are measured here too**, from the activity's
+content rect, because Slint reads them through a Java helper that `cargo-apk`, which
+compiles no Java, cannot put in the APK.
 
 Gamepads do not work: `gilrs` has no Android backend, as it had none for iOS.
 
@@ -181,12 +161,12 @@ Gamepads do not work: `gilrs` has no Android backend, as it had none for iOS.
 | `OSM_SOUND_DEMO_HOME` | `lon,lat` for Locate Me, answering without the network. Longitude first, as MapLibre and GeoJSON order a position |
 | `OSM_SOUND_DEMO_INPUT` | VJ mode's input device, matched on a substring of its name |
 | `OSM_SOUND_DEMO_MUSIC` | The directory Local Music reads, instead of `~/Music`. On macOS Local Music is off unless this is set |
-| `OSM_SOUND_DEMO_TILE_LOD` | `default` puts MapLibre Native's own tile LOD back in place of the distance-based one the app sets, to A/B what it buys — see [Frame rate](#frame-rate) |
-| `OSM_SOUND_DEMO_PREFETCH` | Override MapLibre Native's `prefetch_zoom_delta`; `0` turns prefetching off. Unset by default, and measuring says leave it that way — see [Tile prefetching](#tile-prefetching) |
+| `OSM_SOUND_DEMO_TILE_LOD` | `default` draws every tile at the camera's zoom, in place of the map's distance-based LOD, to A/B what that buys — see [Frame rate](#frame-rate) |
+| `OSM_SOUND_DEMO_PREFETCH` | Override the map's `prefetch_zoom_delta`; `0` turns prefetching off. Unset by default — see [Tile prefetching](#tile-prefetching) |
 | `OSM_SOUND_DEMO_FPS` | Print `shown` and `rendered` frame rates to stderr every second. A gap between them means frames are being dropped at the channel; no gap means the render thread is the limit |
 | `OSM_SOUND_DEMO_RENDERER_TESTS` | Run the opt-in renderer tests, which need a GPU and the network |
 | `OSM_SOUND_DEMO_RENDER_SIZE` | Size the renderer probes measure at, `<width>x<height>` (default 960x640) |
-| `OSM_SOUND_DEMO_READBACK` | Linux with `vulkan`, or macOS: read frames back instead of sharing them with the window, to compare — see [Shared frames](#shared-frames) |
+| `OSM_SOUND_DEMO_READBACK` | macOS and Linux: read frames back instead of sharing them with the window, to compare — see [Shared frames](#shared-frames) |
 | `OSM_SOUND_DEMO_RENDER_SCALE` | Render the map at this fraction of its on-screen size and let Slint scale it up (default 1.0, floor 0.25). The single biggest thing you can trade for frame rate — see [Frame rate](#frame-rate) |
 
 ## Controls
@@ -209,8 +189,8 @@ through one mapping — `the_keyboard_and_the_pad_agree_on_the_face_buttons` che
 against the pad's own bindings rather than against a second copy of the answer.
 
 Q, Cmd+Q and the close button all shut down the same way: playback stops, any download
-still in flight is abandoned, and the render thread is waited for so MapLibre Native closes
-its tile cache properly rather than being cut off mid-write.
+still in flight is abandoned, and the render thread is waited for so the map closes its
+tile cache properly rather than being cut off mid-write.
 
 ### Mouse
 
@@ -271,7 +251,7 @@ MP3 from archive.org ──► StreamingRead ──► rodio Decoder ──► d
                                                                         │
                             camera bearing + band heights/hues ◄────────┘
                                               │
-                            render thread ──► MapLibre Native (continuous) ──► Slint Image
+                            render thread ──► mln-rs (continuous) ──► wgpu texture ──► Slint Image
 ```
 
 - `src/audio.rs` — playback plus the spectrum analysis. A `Tap` source sits between the
@@ -279,7 +259,7 @@ MP3 from archive.org ──► StreamingRead ──► rodio Decoder ──► d
   2048-point FFT over it and folds the result into 16 logarithmic bands, dB-scaled over
   −90..−10 dB like the web demo's `AnalyserNode`. See [The bands](#the-bands) for why they
   are logarithmic and why the window is that size.
-- `src/map/renderer.rs` — the map, and the only file that touches MapLibre Native. Sixty-four
+- `src/map/renderer.rs` — the map, and the file that drives mln-rs. Sixty-four
   `fill-extrusion` layers split buildings into height slices; how many are shown is what X
   switches, and each shown layer drives its own extrusion height and colour.
 - `src/otherman.rs` — the release API client. The native build talks to
@@ -296,9 +276,9 @@ MP3 from archive.org ──► StreamingRead ──► rodio Decoder ──► d
   frame the renderer draws into and the pointer input that drives it. They started as the
   reusable components from
   [maplibre-native-slint](https://github.com/maplibre/maplibre-native-slint) and were
-  trimmed to what this app uses when the map moved to the FFI binding — that project's
-  contract is meant to be filled by its own C++ backend, so there was nothing left to
-  track.
+  trimmed to what this app uses when the map moved to the FFI binding, and then to
+  mln-rs — that project's contract is meant to be filled by its own C++ backend, so there
+  was nothing left to track.
 
 ### Window renderer
 
@@ -312,143 +292,76 @@ Linux uses Skia for that reason alone; other platforms keep Slint's default.
 
 ### Shared frames
 
-On Linux with the `vulkan` feature the map's frames are not read back at all. Skia draws
-the window through wgpu's Vulkan backend, and the map renders into a ring of five images
-on its own Vulkan device whose memory is exported as file descriptors. The window's
-device imports that memory once per ring, wraps each image as a `wgpu::Texture`, and
-hands it to Slint as a `slint::Image`. Each frame used to cost a 9 MB readback, a copy
-into a pixel buffer and an upload for the window renderer to make again; now it costs
-none of them. The code is in `src/map/shared.rs`.
+On macOS and Linux the map's frames are not read back at all. Skia draws the window
+through wgpu, mln-rs renders through wgpu as well, and so the map is handed the window's
+own device: it renders into a ring of five `wgpu::Texture`s made on that device, and each
+frame goes to Slint as a `slint::Image` as it is. There is nothing to export, import or
+copy, and no second device. The code is in `src/map/shared.rs` and `src/map/renderer.rs`.
 
-At 1920x1200 on the AMD RENOIR integrated GPU, on AC power with the performance profile,
-playing from Local Music, one build run three ways:
+Until Slint has set the window's device up, and wherever the window is not drawn with wgpu
+(Android, or `OSM_SOUND_DEMO_READBACK=1`), the map renders on a wgpu device of its own and
+each frame is read back instead.
 
-| Window | Frames | fps |
-| --- | --- | --- |
-| Skia over wgpu (default) | shared | 74–80 |
-| Skia over wgpu (`OSM_SOUND_DEMO_READBACK=1`) | read back | 46–48 |
-| FemtoVG (`SLINT_BACKEND=winit-femtovg`) | read back | 46–48 |
+On the built-in display of a MacBook Pro (1512x949 points at 2x, 120 Hz), full screen,
+playing a track from Otherman, the frame rate the window showed, averaged over 20 s:
 
-Skia on its own changes nothing here: the display is 60 Hz, so the macOS reason does not
-apply, and what held the frame rate down was the readback. These are frames handed to
-Slint; the display still shows at most 60 of them a second, but there is now headroom
-for the heavy moments.
+| Build | fps |
+| --- | --- |
+| maplibre-native-ffi on Metal, frames shared (`main` before the move) | 100.7 (93–108) |
+| mln-rs, waiting for the GPU after each frame | 60.7 (53–65) |
+| mln-rs, frames ordered on the queue (now) | 100.8 (89–109) |
 
-The two are separate devices because they cannot share one: this GPU has a single
-graphics queue, MapLibre Native submits to it from its own thread, and wgpu offers no
-lock to take around its own submissions. Some details that cost time to find:
+Some details that cost time to find:
 
-- **A shown frame stays acquired.** The session never draws into an image whose frame is
-  acquired, so the UI holds each frame until the GPU has finished every draw that
-  sampled it, through `Queue::on_submitted_work_done` registered after each draw. A
-  frame dropped without `release` is discarded, which quarantines its slot for good.
-- **A resize gets a new session.** A ring's images have a fixed size, and both replacing
-  them and detaching are refused while a frame is acquired, which the one on screen
-  always is. The old session is disposed of instead, its ring is marked so the UI hands
-  its frames back at once (nothing draws into them any more, and the image stays on
-  screen because the window's device holds its own reference to the memory), and the
-  map takes the new session once the old one has retired.
-- **Shutting down hands every frame back first,** or the session would never retire and
-  closing the map would wait out its timeout.
-- The images are passed between the devices without a queue family ownership transfer.
-  RADV shows them correctly, but strictly the Vulkan spec asks for one.
+- **Slint's device has to be asked for more.** Slint asks wgpu for WebGL2's limits by
+  default, which allow no storage buffers in a vertex shader, and the map's shaders use
+  them: the first frame failed wgpu's validation. `map_device_settings` in `src/app.rs`
+  asks for WebGPU's own default limits instead, which is what mln-rs asks for when it makes
+  a device of its own.
+- **No waiting for the GPU.** Skia submits to the very queue wgpu does, so a frame is drawn
+  before the window samples it without the map waiting for the GPU after each frame. Waiting
+  cost the difference between the two mln-rs rows above.
+- **A shown frame stays acquired.** The map never draws into a texture whose frame is
+  acquired, so the UI holds each frame until the GPU has finished every draw that sampled
+  it, through `Queue::on_submitted_work_done` registered after each draw. That callback
+  only runs when the device is polled, which the UI does when it draws — and with every
+  texture of the ring held, it may be waiting on the map to draw. So the render thread
+  polls the device as well while it waits for a texture to come back.
+- **The map stays off the device while the window resizes.** wgpu waits for the device to
+  go idle before it reconfigures a surface, and fails if another thread submits work
+  meanwhile — which, sharing the device, the map does all the time. Slint then panics. On
+  winit's `Resized` and `ScaleFactorChanged` the map is paused, waiting out a frame it has
+  under way, and resumes once Slint has drawn the window at its new size.
+- **A resize gets a new ring.** A ring's textures have a fixed size, and the map takes new
+  ones only when none of the old is acquired. The UI's are given up rather than waited
+  for: the map never draws into a replaced texture again, and the window keeps its own
+  reference to the one on screen.
 
-On macOS the same holds with Metal, and more simply. Skia draws the window through wgpu's
-Metal backend, and the map renders into a ring of five textures made on that very device
-— the system default, which both sides pick — so each is wrapped for wgpu as it is,
-with nothing to export or import. Metal takes command buffers from any number of queues,
-so MapLibre Native and wgpu each keep their own, and a Metal frame only becomes
-acquirable once its GPU work has completed, so no fence crosses between them either.
-Acquiring, releasing and resizing work as on Linux. If the window turns out to draw on
-another device, frames are read back instead.
-
-On an M2 Pro's built-in 120 Hz display, full screen, playing from Local Music:
-
-| Window | Frames | fps |
-| --- | --- | --- |
-| Skia over wgpu (default) | shared | 166–218 |
-| Skia over wgpu (`OSM_SOUND_DEMO_READBACK=1`) | read back | 105–121 |
-
-As on Linux these are frames handed to Slint, so past 120 they are headroom rather than
-anything the display shows.
-
-If the window turns out not to be drawn with Vulkan, the map switches back to reading
-frames back.
+Linux has not been run since the move to mln-rs. With maplibre-native-ffi the map rendered
+on a Vulkan device of its own and the window imported its images, and at 1920x1200 on an
+AMD RENOIR integrated GPU that showed 74–80 fps against 46–48 for read-back frames.
 
 ### Rendering backend
 
-The map runs on [maplibre-native-ffi](https://github.com/maplibre/maplibre-native-ffi)'s
-Rust binding. Its backend features are mutually exclusive — the crate ships a separate
-prebuilt native artifact for each — so one has to be named at build time:
+The map is [mln-rs](https://github.com/maplibre/mln-rs), the Rust port of MapLibre Native,
+built with only its `webgpu` backend. wgpu picks the graphics API — Metal on Apple
+platforms, Vulkan or OpenGL elsewhere — so the app names none, and the map can render on
+the device the window is drawn with. mln-rs also has native Metal, Vulkan, OpenGL and
+D3D12 backends; they are left out because a frame from them would have to cross to the
+window's wgpu device, which is what the code before this did.
 
-| Feature | Platform | Device created by |
-| --- | --- | --- |
-| `opengl` | Linux, Android | EGL: an ES 3 context on the render thread, which the session joins as a share group. Linux asks for Mesa's surfaceless platform, which Android has no equivalent of — there the default display is used, since nothing binds a window surface to it either way |
-| `vulkan` | Linux | `ash`, headless: instance, physical device with a graphics queue, and a one-queue logical device — no surface and no swapchain |
-| `metal` | macOS, iOS | `MTLCreateSystemDefaultDevice` |
+The app used [maplibre-native-ffi](https://github.com/maplibre/maplibre-native-ffi)'s Rust
+binding before. That project now builds its C library from mln-rs itself and has dropped
+the Rust binding, so the map moved to mln-rs directly. The FFI build named its backend with
+a feature, created the graphics device itself, and drove the map through render sessions
+and futures; mln-rs drives a map with plain calls on the thread that owns it.
 
-```bash
-cargo run --release --features opengl
-```
-
-There is no default, because defaulting to one would silently break the platforms it does
-not suit; naming none, or naming two, stops the build with a message rather than a linker
-error.
-
-**On AC power Vulkan is well ahead of OpenGL.** Measured at 1920x1200 in release on an AMD
-RENOIR integrated GPU with `report_playing_frame_rate`, on AC with the `performance`
-platform profile, taking turns between the backends for three runs each:
-
-| Backend | still | camera only | camera + 16 bands |
-| --- | --- | --- | --- |
-| `opengl` | 33.9 fps | 35.8 fps | 28.9 fps |
-| `vulkan` | 64.9 fps | 63.6 fps | **48.4 fps** |
-
-Background load moves these too: with another application busy on one core, the same
-build gave Vulkan 44.9 fps for camera + 16 bands and OpenGL 29.0, so measure on an
-otherwise idle machine and read the rows against each other rather than the cells
-exactly.
-
-Most of Vulkan's lead comes from the order in which the render thread queues its work.
-The session runs driver work in the order it arrives, and the thread used to arm the
-next frame demand before asking for the readback of the frame it had just been handed.
-Whenever an update was already waiting, that demand drew a whole frame first, about
-10 ms, while the readback itself takes about 3.5 ms. The demand is now armed only after
-the readback is queued, so the next frame draws while this one is copied out for Slint.
-That took Vulkan from 32 to about 53 fps for camera + 16 bands when it went in. OpenGL
-gains nothing from it, because its driver work runs on the render thread anyway.
-
-Earlier measurements had Vulkan far behind: 17.8, 25.3 and 23.0 fps against OpenGL's
-36.2, 35.3 and 30.3, and before the switch to distance-based tile LOD (see
-[Frame rate](#frame-rate)) 5.8 fps against 25.1 for camera + 16 bands. Their power state
-was not recorded, and that gap did not come back on AC. In the slow state, sampling the
-stacks put almost half of MapLibre Native's render thread in the `memcmp` that
-`mln::vulkan::BufferResource::update` runs against a buffer mapped from uncached memory;
-on AC that call never showed up. So write down whether the machine is on battery, and its
-platform profile (`/sys/firmware/acpi/platform_profile`), next to any numbers, and compare
-the backends within one session rather than against this table.
-
-Unlike the older `maplibre_native` crate, this one hands the graphics plumbing to the
-caller: there is no headless renderer that makes its own device. `src/map/renderer.rs`
-creates the device, attaches an *owned texture* render target at the map's size, and reads
-the frame back as premultiplied RGBA8 with `RenderSessionHandle::read_texture` for Slint.
-The binding downloads a prebuilt native artifact, so a clean build takes well under a
-minute rather than compiling MapLibre Native from source.
-
-The device is created once and leaked on purpose: a render target borrows those handles,
-and a map outlives any one session. The handles are held as plain addresses, since raw
-pointers are not `Send` and the Vulkan ones live in a static.
-
-The map runs in `MapMode::Continuous` on the runtime's own worker threads. Commands go in
-without waiting, and what comes back arrives on callbacks: the runtime's event handler
-says when the style has loaded, which is when the band layers can be added, and a camera
-transition's end handler says when a flight has landed. The render thread keeps one frame
-demand armed with `FrameDemandFlag::WAIT_FOR_UPDATE`, so every update the map publishes —
-tiles arriving, a flight stepping — is drawn without being asked for; `needs_repaint` on a
-frame result, set during a paint transition, is answered with a repaint. On OpenGL the
-session shares the render thread's EGL context and its driver work is serviced there; on
-Vulkan and Metal it drives itself.
-
+The map runs in continuous mode on a thread of its own (see
+[Differences from the web demo](#differences-from-the-web-demo)). The render thread sleeps
+on an inbox that the UI's commands, the map's wakes and frames coming back all arrive in.
+Each pass it lets the map take in what has happened — the style loading, which is when the
+band layers can be added, or a flight landing — and calls `Map::render`, which draws when
+the map has changed or a command asked for a frame.
 
 ### Frame rate
 
@@ -456,17 +369,22 @@ What costs this demo its frame rate is measurable with `report_playing_frame_rat
 the environment table above for how to run it). Numbers are release builds on an AMD
 RENOIR integrated GPU.
 
-Almost all of a frame is MapLibre Native drawing on the GPU. Sending the camera and the
+The numbers in this section were measured with the maplibre-native-ffi build, before the
+move to mln-rs; the reasoning behind each choice still holds, but the numbers have not been
+taken again.
+
+Almost all of a frame is the map drawing on the GPU. Sending the camera and the
 band updates costs microseconds, and the readback and copy for Slint about 6 ms at
 960x640 — what a background-only style costs end to end.
 
-**The tile LOD.** By default MapLibre Native draws every visible tile at the camera's
+**The tile LOD.** MapLibre Native's default was to draw every visible tile at the camera's
 zoom. At a pitch of 70° that fills the ground with z16 tiles right up to the horizon,
 where they are too small to read and show as noise; on OpenGL at 960x640 a frame took
-31 ms at 70° against 10 ms at 45°. `TileLodMode::Distance` draws coarser tiles further
-away, and the app sets it. The foreground is identical either way — only the horizon
-changes, and reads better for it. `OSM_SOUND_DEMO_TILE_LOD=default` puts the old mode
-back for comparison. Camera + 16 bands:
+31 ms at 70° against 10 ms at 45°. Drawing coarser tiles further away fixes that, and the
+foreground is identical either way — only the horizon changes, and reads better for it. The
+FFI build asked for it with `TileLodMode::Distance`; mln-rs does it by default, through
+`lod_zoom_tolerance`. `OSM_SOUND_DEMO_TILE_LOD=default` raises the tolerance so far that
+every tile stays at the camera's zoom, for comparison. Camera + 16 bands, with the FFI:
 
 | Render size | `opengl` default | `opengl` distance | `vulkan` default | `vulkan` distance |
 | --- | --- | --- | --- | --- |
@@ -478,8 +396,9 @@ back for comparison. Camera + 16 bands:
 One run each, and runs vary — 960x600 coming out below 1280x800 on OpenGL is that noise,
 and a Vulkan run at 1920x1200 once gave 32 fps where two repeats gave 23 — so read the
 columns against each other rather than the cells exactly. The machine's power state was
-not recorded for these runs either (see [Rendering backend](#rendering-backend)), so the
-Vulkan columns in particular describe one state of the machine, not Vulkan in general.
+not recorded for these runs either, and on that machine Vulkan on battery once ran at a
+third of its speed on AC, so the Vulkan columns in particular describe one state of the
+machine, not Vulkan in general.
 
 **The pixels.** Everything the map does scales with the area it covers, so after the LOD
 the render size is the next thing to trade. `OSM_SOUND_DEMO_RENDER_SCALE` buys frame rate
@@ -500,11 +419,11 @@ layer set at all, not how many layers it touched: rewriting one band per pass an
 rewriting all sixteen measured the same, 8.3 fps against 8.1. Holding the bands to one
 batch per 150 ms took 1920x1200 from 7.0 fps to 9.8, and 1280x800 to 20.4.
 
-None of that applies now. `set_layer_property` does not touch the layer set, so the bands
+None of that applies now. `set_style_layer_property` does not touch the layer set, so the bands
 update every frame and the interval knob is gone. The numbers are kept here because they
 are why the app moved to the FFI binding.
 
-Things that turned out not to be the problem, in case they look tempting: turning
+Things that turned out not to be the problem with the FFI build: turning
 MapLibre Native's run loop more times per pass (worse — 21 fps at one turn, 6 at eight,
 3 at thirty-two), and dropping frames at the render-thread channel (never happened;
 `OSM_SOUND_DEMO_FPS` shows `shown` and `rendered` matching).
@@ -512,14 +431,14 @@ MapLibre Native's run loop more times per pass (worse — 21 fps at one turn, 6 
 
 ### Tile prefetching
 
-`prefetch_zoom_delta` is how many zoom levels above the current one MapLibre Native may
-pull a coarse parent tile from, so there is something to draw over ground whose own tile
-has not arrived. It only fires while the map is moving, and only in `Continuous` mode.
+`prefetch_zoom_delta` is how many zoom levels below the current one the map also loads
+tiles for, so there is something coarse to draw over ground whose own tile has not
+arrived. It only fires while the map is moving.
 
-The app does not set it. That is a measured decision rather than an oversight: the default
-of 4 beat both alternatives. `report_prefetch_effect` jumps between six cities with a
-cleared cache and reads how much of the frame is not flat background after 1.2 s at each,
-which is what prefetching is supposed to improve:
+The app does not set it. That is a measured decision rather than an oversight: with the
+FFI build, MapLibre Native's default of 4 beat both alternatives. `report_prefetch_effect`
+jumps between six cities with a cleared cache and reads how much of the frame is not flat
+background after 1.2 s at each, which is what prefetching is supposed to improve:
 
 | `OSM_SOUND_DEMO_PREFETCH` | filled | fps |
 | --- | --- | --- |
@@ -531,40 +450,39 @@ Three runs each at 1280x800 on Metal. The default is not only better but steady,
 turning prefetching off swings between 35% and 50% depending on which tiles happen to
 arrive first. The higher frame rate at `0` and `8` is not a win — it is the map drawing
 less, and at `8` drawing almost nothing: asking for zoom-8 tiles under a zoom-16 camera
-floods the connection and starves the tiles actually being looked at.
+floods the connection and starves the tiles actually being looked at. mln-rs's default has
+not been measured against these.
 
-`set_tile_options` also carries the LOD controls. `lod_mode` is set to `Distance`, which
-is worth two to three times the frame rate at this pitch — see [Frame rate](#frame-rate).
-The finer knobs (`lod_min_radius`, `lod_scale`, `lod_pitch_threshold`, `lod_zoom_shift`)
-are left at MapLibre Native's defaults and untested.
+`set_tile_options` also carries the LOD controls, `lod_zoom_tolerance` and
+`lod_zoom_shift`. Both are left at mln-rs's defaults unless `OSM_SOUND_DEMO_TILE_LOD` says
+otherwise.
 
 
 ### Differences from the web demo
 
 Some of these are deliberate, some are limits of the current Rust bindings.
 
-- **Rendering runs on its own thread.** Reading a frame back blocks until it lands, and on
-  OpenGL the render session's driver work has to run on the thread whose EGL context it
-  shares; neither belongs in a Slint callback. The UI thread only posts camera and band
-  updates and picks up finished frames.
-- **Fly-to is MapLibre Native's own.** `Fly To` hands the camera over with
-  a `CameraUpdateMode::Fly` camera update and follows along until the transition's end
-  handler fires; MapLibre picks
+- **Rendering runs on its own thread.** mln-rs lays out tiles and draws on the thread that
+  calls it, which is milliseconds a frame that do not belong in a Slint callback. The UI
+  thread only posts camera and band updates and picks up finished frames.
+- **Fly-to is the map's own.** `Fly To` hands the camera over with a
+  `CameraUpdateMode::Fly` camera update and follows along until the map reports that the
+  command has ended; the map picks
   the duration from the distance, as the web demo's `flyTo` did, unless `MAPLIBRE_FLY_MS`
   says otherwise. Anything that moves the camera — a drag, the sticks, an effect — cancels
   the flight. As in the web demo, the building animation pauses during a fly.
 - **No "hash"**: the web demo kept the camera in the URL, which a native binary has no use
   for.
-- **Pitch opens at 70°**, as the web demo did, and goes to 85°. MapLibre Native clamps at
+- **Pitch opens at 70°**, as the web demo did, and goes to 85°. The map clamps at
   60° unless `BoundOptions::max_pitch` is raised first — asking for more without that
   silently gives 60 back.
 - **Vector tiles come from `planet.pmtiles`**, as in the web demo. The style is
   tile.openstreetmap.jp's toner-ja, bundled as `style/style.json` with its three sources —
   `openmaptiles`, `takeshima` and `hoppo` — pointed at `pmtiles://asset://pmtiles/*.pmtiles`.
-  MapLibre Native reads PMTiles itself, so there is no protocol to register as the web
+  mln-rs reads PMTiles itself, so there is no protocol to register as the web
   demo had to. `asset://` is the way to write a relative path here: the style is handed over
   as JSON, so nothing resolves a URL against its location, and `file://` takes what follows
-  it as a path from the working directory. `asset://` resolves against the runtime's asset
+  it as a path from the working directory. `asset://` resolves against the context's asset
   path, which the desktop build sets to this project. An archive that is not there — not
   downloaded yet, or on Android and iOS, where the asset path is not this project — is read
   from `https://tile.openstreetmap.jp/static/` instead; the check runs on every style load.
@@ -692,8 +610,8 @@ jumping to a new phase.
 **X — how finely the skyline is cut.** Sixteen height slices or sixty-four. The style
 carries all sixty-four layers from the moment it loads and the coarse setting hides all but
 every fourth, widening those to cover the gap. Hiding rather than removing is the point:
-changing the layer set is what makes MapLibre Native re-run tile layout for the building
-source, which is what once left the map blank while a track played.
+changing the layer set is what makes the map re-run tile layout for the building source,
+which is what once left the map blank while a track played.
 
 The sixteen frequency bands are spread over however many slices are shown by
 interpolation, not by repeating each band four times — repeating gives four identical
@@ -720,8 +638,8 @@ beyond, and the beat — the mean of the four lowest bands — travels outwards 
 at 50 ms a ring, with a ripple running across the rings on top. The web demo added a
 second set of layers for the rings; here the first 24 of the sixty-four slice layers are
 refiltered instead, for the same reason the slices are hidden rather than removed. Each
-ring is a `distance` filter from the centre, which MapLibre Native evaluates against
-building polygons as well as points and lines; `wave_rings_cut_the_buildings_by_distance`
+ring is a `distance` filter from the centre, which mln-rs evaluates against building
+polygons as well as points and lines; `wave_rings_cut_the_buildings_by_distance`
 holds that.
 
 Moving the map moves the centre, once the camera has drifted more than 20 m from it and
@@ -789,7 +707,7 @@ in the same band at 44.1, 48, 88.2, 96 and 192 kHz.
 ### The band animation
 
 Each of the sixteen band layers is created once, and the animation then sets
-`fill-extrusion-height` and `fill-extrusion-color` on it with `set_layer_property`.
+`fill-extrusion-height` and `fill-extrusion-color` on it with `set_style_layer_property`.
 
 That is the reason this app moved to the FFI binding. The older `maplibre_native` crate had
 no paint-property setter, so a band update meant removing and re-adding the layer — and
@@ -806,8 +724,9 @@ flight and resumes on `moveend`.
 
 ### Frame cost
 
-Measured on an Apple Silicon Mac in release, at 1024x720 with a track playing and the band
-animation running every frame: **58 fps**, including the CPU read-back of every frame.
+Measured on a MacBook Pro's built-in display in release, full screen with a track playing
+and the band animation running every frame: **about 100 fps**, with frames shared — see
+[Shared frames](#shared-frames).
 
 
 ## Tests
