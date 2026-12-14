@@ -76,19 +76,24 @@ pub struct Bridge {
 impl Bridge {
     /// Installs the rendering notifier through which the bridge learns the
     /// window's device, which goes to `on_gpu`, and when each draw has been
-    /// submitted.
+    /// submitted, which `on_drawn` hears of too.
     pub fn attach(
         bridge: &Rc<RefCell<Self>>,
         window: &slint::Window,
         on_gpu: impl Fn(Gpu) + 'static,
+        on_drawn: impl Fn() + 'static,
     ) {
         let bridge = Rc::downgrade(bridge);
         let result = window.set_rendering_notifier(move |state, api| {
             let Some(bridge) = bridge.upgrade() else {
                 return;
             };
+            let drawn = matches!(state, slint::RenderingState::AfterRendering);
             if let Some(gpu) = bridge.borrow_mut().notify(state, api) {
                 on_gpu(gpu);
+            }
+            if drawn {
+                on_drawn();
             }
         });
         if let Err(error) = result {

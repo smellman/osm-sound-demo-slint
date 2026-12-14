@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -527,9 +527,27 @@ impl MapLibre {
     pub fn attach_window(&self, window: &slint::Window) {
         #[cfg(shared_frames)]
         {
+            use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+
             let inbox = Arc::clone(&self.inbox);
-            super::shared::Bridge::attach(&self.bridge, window, move |gpu| {
-                inbox.send(Command::Gpu(gpu));
+            let drawn = Arc::clone(&self.inbox);
+            super::shared::Bridge::attach(
+                &self.bridge,
+                window,
+                move |gpu| inbox.send(Command::Gpu(gpu)),
+                // By now Slint has reconfigured the surface for the new size.
+                move || drawn.resume(),
+            );
+            let inbox = Arc::clone(&self.inbox);
+            window.on_winit_window_event(move |_, event| {
+                if matches!(
+                    event,
+                    winit::event::WindowEvent::Resized(_)
+                        | winit::event::WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    inbox.pause();
+                }
+                EventResult::Propagate
             });
         }
         #[cfg(not(shared_frames))]
@@ -867,12 +885,26 @@ pub fn create_map(
 /// and a scheduled repaint sets its own deadline.
 const IDLE_TICK: Duration = Duration::from_millis(250);
 
+/// How often the render thread polls the window's device for frames coming
+/// back while every texture of the ring is held.
+const STALL_POLL: Duration = Duration::from_millis(1);
+
 /// What reaches the render thread: the UI's commands, and wakes from the map
 /// for work it has finished on its own threads — a tile, a glyph, a style.
+///
+/// It also keeps the map off the window's device while the window resizes.
+/// wgpu waits for a device to go idle before it reconfigures a surface, and
+/// fails — panicking in Slint — if another thread submits work meanwhile; with
+/// frames shared, the map submits to the window's device all the time.
 #[derive(Default)]
 struct Inbox {
     state: Mutex<InboxState>,
     changed: Condvar,
+    /// The window is resizing: the map draws nothing until Slint has drawn
+    /// the window at its new size.
+    paused: AtomicBool,
+    /// Held while the map draws, so a pause can wait for a frame under way.
+    drawing: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -923,6 +955,37 @@ impl Inbox {
                 .0;
         }
         state.woken = false;
+    }
+
+    /// Keeps the map off the device from now on, waiting out a frame it has
+    /// under way.
+    fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        drop(
+            self.drawing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+    }
+
+    /// Lets the map draw again after a pause.
+    fn resume(&self) {
+        if self.paused.swap(false, Ordering::SeqCst) {
+            self.wake();
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Leave to draw, held until the frame is done, or `None` while paused.
+    fn draw(&self) -> Option<MutexGuard<'_, ()>> {
+        let guard = self
+            .drawing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (!self.paused()).then_some(guard)
     }
 
     /// The commands that have arrived, and whether the inbox has closed.
@@ -1177,7 +1240,7 @@ impl Engine {
 
     /// Whether another frame is worth rendering.
     fn wants_frame(&self) -> bool {
-        if self.stalled {
+        if self.stalled || self.inbox.paused() {
             return false;
         }
         self.dirty
@@ -1191,6 +1254,10 @@ impl Engine {
     /// When the render thread has to look again with nothing arriving: the
     /// map's next scheduled repaint, or the idle tick.
     fn next_deadline(&self) -> Instant {
+        // A pause ends with a wake, but the poll a stall needs does not.
+        if self.stalled {
+            return Instant::now() + STALL_POLL;
+        }
         let idle = Instant::now() + IDLE_TICK;
         self.map
             .as_ref()
@@ -1204,6 +1271,16 @@ impl Engine {
     fn pump(&mut self, timeout: Option<Duration>) {
         if self.map.is_none() {
             return;
+        }
+        #[cfg(shared_frames)]
+        if self.stalled
+            && let Some(gpu) = &self.gpu
+        {
+            // The UI hands a frame back from a callback that runs when the
+            // device is polled, and it polls only when it draws — which,
+            // with every texture of the ring held, it may be waiting on the
+            // map to do. Polling here as well runs the callbacks either way.
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
         }
         if let Some(timeout) = timeout
             && !self.wants_frame()
@@ -1246,6 +1323,8 @@ impl Engine {
 
     /// Renders one frame, first bringing the band layers up to date.
     fn render(&mut self) -> Option<Frame> {
+        let inbox = Arc::clone(&self.inbox);
+        let _drawing = inbox.draw()?;
         self.ensure_map()?;
         // Only on a change: every one of these is a map update, which is drawn,
         // so sending them unconditionally would keep the map drawing forever.
@@ -1461,7 +1540,11 @@ impl Engine {
                 size: MapSize::new(self.size.0, self.size.1),
                 ring: borrowed,
                 device,
-                producer_sync_kinds: SyncKinds::NONE,
+                // Skia draws on the very queue wgpu submits to, so a frame
+                // is drawn before the window samples it without the map
+                // waiting for the GPU: waiting held a frame at the window's
+                // full size to 60 fps where the FFI's Metal made 100.
+                producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
             })
             .map_err(|error| error.to_string())?;
         self.ring = Some(new_ring(textures));
