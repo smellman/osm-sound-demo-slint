@@ -10,9 +10,6 @@ use crate::MapAdapter;
 
 // The style's glyphs and sprite, compiled in.
 mod bundled;
-// Android answers MapLibre Native's own requests itself; see the module.
-#[cfg(target_os = "android")]
-mod fetch;
 mod renderer;
 #[cfg(shared_frames)]
 mod shared;
@@ -24,7 +21,6 @@ pub use renderer::{CameraBoost, Light, MapLibre, SLICE_MODES, SLICES, create_map
 pub fn push_state(ui: &AppWindow, map: &mut MapLibre) -> bool {
     let adapter = ui.global::<MapAdapter>();
 
-    map.tidy_shared();
     let mut frame = map.take_frame();
     // Every frame carries it, so only touch the property when it changes.
     if let Some(attribution) = frame.as_ref().and_then(|frame| frame.attribution.as_ref())

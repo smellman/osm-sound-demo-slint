@@ -1309,9 +1309,8 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
         return Ok(false);
     }
     let selector = slint::BackendSelector::new().renderer_name("skia".to_owned());
-    #[cfg(feature = "metal")]
     if std::env::var_os("OSM_SOUND_DEMO_READBACK").is_none() {
-        let mut settings = slint::wgpu_30::WGPUSettings::default();
+        let mut settings = map_device_settings();
         settings.backends = slint::wgpu_30::wgpu::Backends::METAL;
         return selector
             .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(settings))
@@ -1321,10 +1320,9 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     selector.select().map(|()| false)
 }
 
-/// Draws the window with Skia on Linux too. With the `vulkan` feature it draws
-/// through wgpu's Vulkan backend, so the map's frames can be imported as
-/// textures instead of read back — see "Shared frames" in the README.
-/// `OSM_SOUND_DEMO_READBACK` keeps Skia but reads frames back, to compare;
+/// Draws the window with Skia on Linux too. It draws through wgpu's Vulkan
+/// backend, so the map's frames can be shown as textures instead of read back
+/// — see "Shared frames" in the README. `OSM_SOUND_DEMO_READBACK` keeps Skia but reads frames back, to compare;
 /// `SLINT_BACKEND` overrides the lot.
 #[cfg(target_os = "linux")]
 fn select_window_renderer() -> Result<bool, slint::PlatformError> {
@@ -1332,9 +1330,8 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
         return Ok(false);
     }
     let selector = slint::BackendSelector::new().renderer_name("skia".to_owned());
-    #[cfg(feature = "vulkan")]
     if std::env::var_os("OSM_SOUND_DEMO_READBACK").is_none() {
-        let mut settings = slint::wgpu_30::WGPUSettings::default();
+        let mut settings = map_device_settings();
         settings.backends = slint::wgpu_30::wgpu::Backends::VULKAN;
         return selector
             .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(settings))
@@ -1342,6 +1339,19 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
             .map(|()| true);
     }
     selector.select().map(|()| false)
+}
+
+/// The window's wgpu device, made fit for the map to render on as well.
+///
+/// Slint asks for WebGL2's limits by default, which allow no storage buffers
+/// in a vertex shader; the map's shaders use them, so the device is asked for
+/// WebGPU's own defaults instead — what mln-rs asks for when it makes a device
+/// of its own. Slint still raises the texture size to the adapter's.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn map_device_settings() -> slint::wgpu_30::WGPUSettings {
+    let mut settings = slint::wgpu_30::WGPUSettings::default();
+    settings.device_required_limits = slint::wgpu_30::wgpu::Limits::default();
+    settings
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

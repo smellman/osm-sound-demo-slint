@@ -8,9 +8,10 @@
 //! module has no file for — a font range, or a style loaded from
 //! `MAPLIBRE_STYLE_URL` — goes out to the network as it always did.
 
-#[cfg(not(target_os = "android"))]
-use maplibre_native_ffi::{ResourceProvider, RuntimeHandle};
-use maplibre_native_ffi::{ResourceRequestHandle, ResourceResponse, ResourceResponseStatus};
+use std::sync::Arc;
+
+use mln_rs::mln_engine::storage::Response;
+use mln_rs::{Context, ResourceRequest};
 
 /// Every bundled file, keyed by its path under `style/` and sorted by it.
 /// Written by `build.rs`.
@@ -41,45 +42,21 @@ pub fn lookup(url: &str) -> Option<&'static [u8]> {
 }
 
 /// Installs a provider that answers bundled files and passes everything else
-/// to MapLibre's own networking. Android installs its own provider instead,
-/// which asks [`answer`] first; see `fetch`.
-///
-/// Waits for the runtime to take it, so it is in place before the style load
-/// sends the first request.
-#[cfg(not(target_os = "android"))]
-pub fn install(runtime: &RuntimeHandle) -> maplibre_native_ffi::Result<()> {
-    let provider = ResourceProvider::new(|request, handle| {
-        if let Err(handle) = answer(&request.resolved_url, handle)
-            && let Err((_, error)) = handle.pass_through()
-        {
-            eprintln!("handing a map request to the network failed: {error}");
+/// to the map's own networking. Before the style load sends the first request.
+pub fn install(context: &Context) {
+    context.set_resource_provider(|request: ResourceRequest| {
+        let answered = match lookup(&request.resource().url) {
+            Some(bytes) => request.respond(Response {
+                data: Some(Arc::new(bytes.to_vec())),
+                ..Default::default()
+            }),
+            None => request.pass_through(),
+        };
+        // Refused only for a request the map has already cancelled.
+        if let Err(error) = answered {
+            eprintln!("answering a map request failed: {error}");
         }
     });
-    let installed = runtime.set_resource_provider(provider)?;
-    match installed.wait(std::time::Duration::from_secs(5)) {
-        Ok(result) => result.map(|_| ()),
-        Err(_) => {
-            eprintln!("the runtime did not take the bundled-file provider in time");
-            Ok(())
-        }
-    }
-}
-
-/// Answers `url` from the bundle if it can, completing `handle` inline. A URL
-/// the bundle has no file for hands the handle back unanswered.
-pub fn answer(url: &str, handle: ResourceRequestHandle) -> Result<(), ResourceRequestHandle> {
-    let Some(bytes) = lookup(url) else {
-        return Err(handle);
-    };
-    let response = ResourceResponse {
-        status: ResourceResponseStatus::Ok,
-        bytes,
-        ..Default::default()
-    };
-    if let Err((_, error)) = handle.complete(&response) {
-        eprintln!("completing a bundled map request failed: {error}");
-    }
-    Ok(())
 }
 
 /// Decodes `%XX` escapes. A font stack with a space in its name arrives as
