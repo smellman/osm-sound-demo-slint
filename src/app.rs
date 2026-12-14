@@ -1295,15 +1295,15 @@ fn step_track(ui: &AppWindow, state: &Rc<RefCell<State>>, delta: isize) {
     }
 }
 
-/// Draws the window with Skia on macOS, where FemtoVG's OpenGL keeps a 120 Hz
-/// display at 60. It draws through wgpu's Metal backend, so the map's frames
-/// can be shown as textures instead of read back — see "Shared frames" in the
-/// README. `OSM_SOUND_DEMO_READBACK` keeps Skia but reads frames back, to
-/// compare; `SLINT_BACKEND` overrides the lot.
+/// Draws the window with Skia on macOS and iOS: on macOS FemtoVG's OpenGL keeps
+/// a 120 Hz display at 60. It draws through wgpu's Metal backend, so the map's
+/// frames can be shown as textures instead of read back — see "Shared frames"
+/// in the README. `OSM_SOUND_DEMO_READBACK` keeps Skia but reads frames back,
+/// to compare; `SLINT_BACKEND` overrides the lot.
 ///
 /// Returns whether the map should share its frames with the window rather than
 /// have them read back.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     if std::env::var_os("SLINT_BACKEND").is_some() {
         return Ok(false);
@@ -1322,8 +1322,8 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
 
 /// Draws the window with Skia on Linux too. It draws through wgpu's Vulkan
 /// backend, so the map's frames can be shown as textures instead of read back
-/// — see "Shared frames" in the README. `OSM_SOUND_DEMO_READBACK` keeps Skia but reads frames back, to compare;
-/// `SLINT_BACKEND` overrides the lot.
+/// — see "Shared frames" in the README. `OSM_SOUND_DEMO_READBACK` keeps Skia
+/// but reads frames back, to compare; `SLINT_BACKEND` overrides the lot.
 #[cfg(target_os = "linux")]
 fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     if std::env::var_os("SLINT_BACKEND").is_some() {
@@ -1347,14 +1347,14 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
 /// in a vertex shader; the map's shaders use them, so the device is asked for
 /// WebGPU's own defaults instead — what mln-rs asks for when it makes a device
 /// of its own. Slint still raises the texture size to the adapter's.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 fn map_device_settings() -> slint::wgpu_30::WGPUSettings {
     let mut settings = slint::wgpu_30::WGPUSettings::default();
     settings.device_required_limits = slint::wgpu_30::wgpu::Limits::default();
     settings
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
 fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     Ok(false)
 }

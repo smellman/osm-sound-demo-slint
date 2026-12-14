@@ -54,6 +54,6 @@ targets:
     sources: []
     postCompileScripts:
       - script: |
-          ./build_for_ios_with_cargo.bash osm-sound-demo-slint --features metal
+          ./build_for_ios_with_cargo.bash osm-sound-demo-slint
         outputFileLists:
             $TARGET_BUILD_DIR/$EXECUTABLE_PATH

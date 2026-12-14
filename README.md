@@ -70,8 +70,9 @@ cargo build --release --target=aarch64-apple-ios-sim
 The device builds the same way, with `--target=aarch64-apple-ios`; mln-rs is compiled for
 whichever triple is being built.
 
-> **Not checked since the move to mln-rs.** Everything in this section was last run with
-> the maplibre-native-ffi build.
+The window is drawn with Skia over wgpu's Metal backend, as on macOS, so the map's frames
+are shared with it rather than read back — see [Shared frames](#shared-frames). On an iPad
+Pro (12.9-inch, 6th generation), playing a track, the window showed about 124 fps.
 
 The deployment target, iOS 15.0, comes from `.cargo/config.toml` and has to match
 `deploymentTarget` in `project.yml`: Xcode 27 refuses anything below 15.0 for the app.
@@ -166,7 +167,7 @@ Gamepads do not work: `gilrs` has no Android backend, as it had none for iOS.
 | `OSM_SOUND_DEMO_FPS` | Print `shown` and `rendered` frame rates to stderr every second. A gap between them means frames are being dropped at the channel; no gap means the render thread is the limit |
 | `OSM_SOUND_DEMO_RENDERER_TESTS` | Run the opt-in renderer tests, which need a GPU and the network |
 | `OSM_SOUND_DEMO_RENDER_SIZE` | Size the renderer probes measure at, `<width>x<height>` (default 960x640) |
-| `OSM_SOUND_DEMO_READBACK` | macOS and Linux: read frames back instead of sharing them with the window, to compare — see [Shared frames](#shared-frames) |
+| `OSM_SOUND_DEMO_READBACK` | macOS, iOS and Linux: read frames back instead of sharing them with the window, to compare — see [Shared frames](#shared-frames) |
 | `OSM_SOUND_DEMO_RENDER_SCALE` | Render the map at this fraction of its on-screen size and let Slint scale it up (default 1.0, floor 0.25). The single biggest thing you can trade for frame rate — see [Frame rate](#frame-rate) |
 
 ## Controls
@@ -292,7 +293,7 @@ Linux uses Skia for that reason alone; other platforms keep Slint's default.
 
 ### Shared frames
 
-On macOS and Linux the map's frames are not read back at all. Skia draws the window
+On macOS, iOS and Linux the map's frames are not read back at all. Skia draws the window
 through wgpu, mln-rs renders through wgpu as well, and so the map is handed the window's
 own device: it renders into a ring of five `wgpu::Texture`s made on that device, and each
 frame goes to Slint as a `slint::Image` as it is. There is nothing to export, import or

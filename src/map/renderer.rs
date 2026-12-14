@@ -959,6 +959,7 @@ impl Inbox {
 
     /// Keeps the map off the device from now on, waiting out a frame it has
     /// under way.
+    #[cfg(shared_frames)]
     fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
         drop(
@@ -969,6 +970,7 @@ impl Inbox {
     }
 
     /// Lets the map draw again after a pause.
+    #[cfg(shared_frames)]
     fn resume(&self) {
         if self.paused.swap(false, Ordering::SeqCst) {
             self.wake();
