@@ -71,8 +71,17 @@ The device builds the same way, with `--target=aarch64-apple-ios`; mln-rs is com
 whichever triple is being built.
 
 The window is drawn with Skia over wgpu's Metal backend, as on macOS, so the map's frames
-are shared with it rather than read back — see [Shared frames](#shared-frames). On an iPad
-Pro (12.9-inch, 6th generation), playing a track, the window showed about 124 fps.
+are shared with it rather than read back — see [Shared frames](#shared-frames). Playing a
+track, the window showed:
+
+| Device | fps |
+| --- | --- |
+| iPad Pro (12.9-inch, 6th generation) | 280.2 (269–287), averaged over 20 s |
+| iPad mini (6th generation) | about 200, read off the status line |
+
+The displays run at 120 Hz and 60 Hz, so these count frames the window drew rather than
+ones that reached the screen. Before the app set its own tile LOD (see
+[Tile prefetching](#tile-prefetching)), the iPad Pro showed about 124 fps.
 
 The deployment target, iOS 15.0, comes from `.cargo/config.toml` and has to match
 `deploymentTarget` in `project.yml`: Xcode 27 refuses anything below 15.0 for the app.
