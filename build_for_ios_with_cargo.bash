@@ -54,9 +54,8 @@ for arch in $ARCHS; do
             ;;
     esac
 
-    # `maplibre-native-ffi` publishes a prebuilt native artifact for the device
-    # and the simulator alike, pinned by version and checksum, so both download
-    # it. See "iOS" in the README for building one from source instead.
+    # mln-rs is Rust, so it is compiled here for the device or the simulator
+    # alike, with the rest of the app.
     cargo build $MAYBE_RELEASE --target $CARGO_TARGET --bin "$1" "${@:2}"
 
     executables+=("$DERIVED_FILE_DIR/cargo/$CARGO_TARGET/$CARGO_PROFILE/$1")

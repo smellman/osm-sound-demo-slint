@@ -1,25 +1,11 @@
 //! OpenStreetMap Sound Demo — a native rebuild of
-//! <https://github.com/smellman/osm-sound-demo> on MapLibre Native, Slint and
+//! <https://github.com/smellman/osm-sound-demo> on MapLibre (mln-rs), Slint and
 //! rodio.
 //!
 //! The app lives in a library rather than straight in the binary because
 //! Android does not run a `main`: an android-activity app is a `cdylib` that
 //! the platform loads and calls `android_main` on. Desktop keeps its binary,
 //! and both go through [`run`].
-
-// One backend, named explicitly. `maplibre-native-ffi` ships a separate
-// prebuilt native artifact per backend, so this cannot be left to the linker.
-#[cfg(not(any(feature = "vulkan", feature = "opengl", feature = "metal")))]
-compile_error!(
-    "no rendering backend selected: build with --features vulkan (Linux), \
-     --features opengl (Linux and Android), or --features metal (macOS and iOS)"
-);
-#[cfg(any(
-    all(feature = "vulkan", feature = "opengl"),
-    all(feature = "vulkan", feature = "metal"),
-    all(feature = "opengl", feature = "metal"),
-))]
-compile_error!("only one rendering backend can be enabled at a time");
 
 mod app;
 mod audio;
@@ -56,7 +42,7 @@ pub(crate) fn android_app() -> Option<&'static slint::android::AndroidApp> {
 fn android_main(android: slint::android::AndroidApp) {
     let _ = ANDROID.set(android.clone());
     // Before Slint takes the app over, while the activity pointer is still to
-    // hand: MapLibre Native needs it or every tile request fails.
+    // hand: the map needs it or every tile request fails.
     if let Err(error) = init_maplibre(&android) {
         eprintln!("the map will not load: {error}");
     }
@@ -69,13 +55,11 @@ fn android_main(android: slint::android::AndroidApp) {
     }
 }
 
-/// Hands MapLibre Native the JVM and Context it needs before it will make an
-/// HTTPS request.
+/// Hands mln-rs the JVM and Context it needs before it will make a request.
 ///
-/// Android has no system-wide certificate store a C++ library can just read;
-/// verification goes through the platform, which means through Java. Without
-/// this the style load fails with "Android TLS verifier is not initialized" and
-/// the map stays black while everything else — including this app's own
+/// On Android mln-rs makes its requests through Java's `HttpURLConnection`, so
+/// the platform verifies the certificates. Without this the style never loads
+/// and the map stays black while everything else — including this app's own
 /// requests, which go through `ureq` and its own roots — carries on working.
 #[cfg(target_os = "android")]
 fn init_maplibre(android: &slint::android::AndroidApp) -> Result<(), String> {
@@ -94,10 +78,11 @@ fn init_maplibre(android: &slint::android::AndroidApp) -> Result<(), String> {
     vm.attach_current_thread(|env| {
         // SAFETY: both pointers are live for the length of the call, which is
         // all the C API borrows them for.
-        let initialized =
-            unsafe { maplibre_native_ffi::init_android(env.get_raw().cast(), activity.cast()) };
+        let initialized = unsafe {
+            mln_rs::mln_engine::storage::android::init(env.get_raw().cast(), activity.cast())
+        };
         Ok::<_, jni::errors::Error>(initialized)
     })
     .map_err(|error| error.to_string())?
-    .map_err(|error| format!("mln_android_init failed: {error}"))
+    .map_err(|error| format!("initializing the map's storage failed: {error}"))
 }

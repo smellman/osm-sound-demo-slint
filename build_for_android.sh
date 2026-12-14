@@ -2,18 +2,13 @@
 # Builds the Android APK.
 #
 # Android needs more setting up than the other targets, and this is all of it in
-# one place. Two things are worth knowing before reading further.
+# one place.
 #
 # The app is a shared library here, not a binary. An android-activity app has no
 # `main`: the platform loads a `cdylib` and calls `android_main`, which is why
 # the crate carries a `[lib]` alongside its binary. `cargo-apk` builds the
-# library and wraps it in an APK.
-#
-# The native MapLibre library is downloaded, as on every other target. It used
-# to be built from source here, because the published `android-arm64` artifact
-# was a floating snapshot that drifted away from the git-pinned binding. The
-# binding now comes from crates.io and pins its artifact by version and
-# checksum, so the two cannot drift.
+# library and wraps it in an APK. The map, mln-rs, is Rust and is compiled with
+# the rest; wgpu picks its graphics API on the device.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,14 +21,6 @@ case "$ABI" in
   arm64-v8a) RUST_TARGET=aarch64-linux-android; CLANG_ARCH=aarch64-linux-android ;;
   x86_64)    RUST_TARGET=x86_64-linux-android;  CLANG_ARCH=x86_64-linux-android ;;
   *) echo "error: unsupported ABI $ABI (try arm64-v8a or x86_64)" >&2; exit 1 ;;
-esac
-# The map's graphics backend: `opengl` (the default) draws through EGL,
-# `vulkan` through the Vulkan loader. The FFI publishes an Android artifact for
-# each, and the crate has no default, so one is always named.
-BACKEND="${BACKEND:-opengl}"
-case "$BACKEND" in
-  opengl|vulkan) ;;
-  *) echo "error: unsupported BACKEND $BACKEND (try opengl or vulkan)" >&2; exit 1 ;;
 esac
 # 26 because cpal plays through AAudio and `libaaudio.so` is not in a sysroot
 # below that; it has to match `min_sdk_version` in Cargo.toml, which is what
@@ -80,18 +67,8 @@ export "CXX_${RUST_TARGET//-/_}=$TOOLCHAIN/bin/${CLANG_ARCH}${API}-clang++"
 export "AR_${RUST_TARGET//-/_}=$TOOLCHAIN/bin/llvm-ar"
 export "CARGO_TARGET_${upper_target}_LINKER=$TOOLCHAIN/bin/${CLANG_ARCH}${API}-clang"
 
-# bindgen runs libclang itself and does not read the CFLAGS above, so it has to
-# be told the triple separately. It must be the versioned one — the NDK's
-# sys/cdefs.h refuses an unversioned target outright ("Unversioned target
-# triples are not supported!"), which is what a bare `--target=aarch64-linux-android`
-# gets you. cargo-apk sets a bare `clang` as CC and passes the version in
-# CFLAGS, so without this the C compiles and the bindings do not.
-export "BINDGEN_EXTRA_CLANG_ARGS_${RUST_TARGET//-/_}=--target=${CLANG_ARCH}${API} --sysroot=$TOOLCHAIN/sysroot"
-
 # This app's pin, named outright so the preflight below checks the targets of
-# the toolchain that will build, wherever the script is run from. It has to
-# match the one the downloaded native library was built with; see
-# rust-toolchain.toml.
+# the toolchain that will build, wherever the script is run from.
 RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(sed -n 's/^ *channel *= *"\(.*\)".*/\1/p' "$here/rust-toolchain.toml" | head -1)}"
 [[ -n "$RUSTUP_TOOLCHAIN" ]] ||
   { echo "error: no channel in rust-toolchain.toml; set RUSTUP_TOOLCHAIN" >&2; exit 1; }
@@ -127,9 +104,9 @@ fi
 
 # --- the APK -----------------------------------------------------------------
 
-echo "==> building the APK for $ABI with $BACKEND"
+echo "==> building the APK for $ABI"
 cd "$here"
-cargo apk build --release --lib --features "$BACKEND" --target "$RUST_TARGET" "$@"
+cargo apk build --release --lib --target "$RUST_TARGET" "$@"
 
 echo
 echo "APK:"

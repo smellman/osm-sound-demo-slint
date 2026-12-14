@@ -8,13 +8,13 @@ fn main() {
 }
 
 /// Sets `shared_frames` where the map's frames can reach the window as
-/// textures rather than being read back: Vulkan on Linux, Metal on macOS.
-/// See `src/map/shared.rs`.
+/// textures rather than being read back: where Slint draws the window with
+/// wgpu, which `Cargo.toml` turns on for macOS, iOS and Linux. See
+/// `src/map/shared.rs`.
 fn shared_frames_cfg() {
     println!("cargo::rustc-check-cfg=cfg(shared_frames)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let feature = |name: &str| std::env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
-    if (os == "linux" && feature("VULKAN")) || (os == "macos" && feature("METAL")) {
+    if os == "linux" || os == "macos" || os == "ios" {
         println!("cargo::rustc-cfg=shared_frames");
     }
 }

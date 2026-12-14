@@ -10,25 +10,12 @@ edition = "2024"
 crate-type = ["lib", "cdylib"]
 
 [features]
-# No default: a backend has to be named. `maplibre-native-ffi` ships one
-# prebuilt native artifact per backend and refuses to have two enabled, so this
-# cannot be resolved per target the way it used to be — and defaulting to one
-# of them would silently break the platforms it does not suit.
-#
-#     cargo run --release --features vulkan     # Linux, the faster one here
-#     cargo run --release --features opengl     # Linux
-#     cargo run --release --features metal      # macOS and iOS
-#     ./build_for_android.sh                    # Android, which is opengl
-#
-# On Linux, Vulkan is the faster of the two. At 1920x1200 in release on an AMD
-# RENOIR integrated GPU, on AC power, it draws camera + 16 bands at about 48 fps
-# against OpenGL's 29; runs in an unrecorded power state once had it far behind.
-# See "Rendering backend" in the README for the numbers and the caveat.
-#
-# Enabling two is refused at compile time rather than left to the linker.
-vulkan = ["maplibre-native-ffi/vulkan", "dep:ash"]
-opengl = ["maplibre-native-ffi/opengl", "dep:glutin_egl_sys", "dep:libloading"]
-metal = ["maplibre-native-ffi/metal", "dep:objc2-metal"]
+# The map renders through wgpu whatever the platform: wgpu picks Metal, Vulkan
+# or OpenGL itself, so nothing here chooses a graphics API any more. These names
+# are kept, empty, so the build scripts that pass them still work.
+vulkan = []
+opengl = []
+metal = []
 
 # Enable Slint's linuxkms backend (libseat-free variant) for console /
 # embedded Linux KMS targets (no X11/Wayland).
@@ -49,45 +36,39 @@ serde_json = "1"
 slint = "1.18"
 ureq = { version = "3", features = ["json"] }
 
-# The FFI hands the graphics plumbing to the caller: the map draws through a
-# device this app creates, so each backend brings the crate that creates one.
-maplibre-native-ffi = "0.202610.3"
-ash = { version = "0.38", optional = true }
-# EGL, for the OpenGL backend. `glutin_egl_sys` is bindings only, so the
-# library itself is opened by hand.
-glutin_egl_sys = { version = "0.7", optional = true }
-libloading = { version = "0.9", optional = true }
+# MapLibre's renderer in Rust. Only its wgpu backend: it can draw on the very
+# device Slint's Skia draws the window with, so a frame reaches the screen
+# without leaving the GPU (see "Shared frames"), and where the window is not
+# drawn with wgpu it draws on a wgpu device of its own and is read back.
+mln-rs = { version = "0.0.26", default-features = false, features = ["webgpu", "mlt", "sqlite-cache"] }
 
-# Metal is every Apple platform, not just macOS: the same `metal` feature builds
-# for iOS and the simulator (see "iOS" in the README), so gating these on
-# `target_os = "macos"` left `metal` naming dependencies that were not there.
-#
-# The same majors as wgpu-hal and the objc2-* frameworks below, so a Metal or
-# UIKit object passes between them as it is. objc2 is not optional: iOS's UIKit
-# calls need it whatever the backend, and winit pulls it in regardless.
+# The same major as the objc2-* frameworks below, so a UIKit object passes
+# between them as it is.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
-objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"], optional = true }
 
 # Skia draws the window on macOS: FemtoVG goes through OpenGL there, which is
 # held to 60 Hz on a 120 Hz display. `app::run` selects it; see "Window
 # renderer" in the README. It draws through wgpu's Metal backend, and
 # `unstable-wgpu-30` lets it take the map's frames as wgpu textures, rendered
-# on the same device — see "Shared frames".
+# on the same device — see "Shared frames". `unstable-winit-030` is for the
+# window's resize events, which the map has to stay off the device for.
 [target.'cfg(target_os = "macos")'.dependencies]
-slint = { version = "1.18", features = ["renderer-skia", "unstable-wgpu-30"] }
+slint = { version = "1.18", features = ["renderer-skia", "unstable-wgpu-30", "unstable-winit-030"] }
 
 # Skia draws the window on Linux as well, and `unstable-wgpu-30` lets it take
-# the map's frames as wgpu textures: with the `vulkan` feature the map renders
-# into images the window's device imports, so nothing is read back. See
-# "Shared frames" in the README.
+# the map's frames as wgpu textures: the map renders on the window's own
+# device, so nothing is read back. See "Shared frames" in the README.
 [target.'cfg(target_os = "linux")'.dependencies]
-slint = { version = "1.18", features = ["renderer-skia", "unstable-wgpu-30"] }
+slint = { version = "1.18", features = ["renderer-skia", "unstable-wgpu-30", "unstable-winit-030"] }
 
 # The audio session iOS needs before it will make a sound. cpal pulls this crate
 # in already but never sets a category or activates the session, so the app does
 # it; see the `session` module in src/audio.rs.
 [target.'cfg(target_os = "ios")'.dependencies]
+# Skia over wgpu's Metal backend, as on macOS, so the map's frames are shared
+# with the window rather than read back.
+slint = { version = "1.18", features = ["renderer-skia", "unstable-wgpu-30", "unstable-winit-030"] }
 objc2-avf-audio = { version = "0.3", features = ["AVAudioSession", "AVAudioSessionTypes"] }
 # Handing a URL to Safari, which on iOS is UIKit's job rather than a subprocess'.
 objc2-ui-kit = { version = "0.3", features = ["UIApplication", "UIResponder", "block2"] }
@@ -97,13 +78,11 @@ objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSDictio
 # drives for us; the feature is only meaningful on that target.
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.18", features = ["backend-android-activity-06"] }
-# MapLibre Native does its own HTTP on Android and will not touch HTTPS until
-# `mln_android_init` has handed it a JVM and a Context — without that the style
-# never loads and the map stays black while the rest of the app works. The
-# binding wraps that call as `init_android`; `jni` and `ndk-context` are what
-# produce the two arguments.
+# mln-rs makes its HTTP requests through Java's HttpURLConnection on Android,
+# and does nothing until `storage::android::init` has handed it a JVM and a
+# Context — without that the style never loads and the map stays black while
+# the rest of the app works. `jni` is what attaches the thread for the call.
 jni = "0.22"
-ndk-context = "0.1"
 
 # What cargo-apk writes into the APK's manifest. INTERNET is not optional: the
 # map's tiles and every track come over the network, and an Android app that
@@ -148,9 +127,3 @@ name = "android.permission.RECORD_AUDIO"
 
 [build-dependencies]
 slint-build = "1.18"
-
-# A Metal-only probe of the FFI on its own; the attach call it makes exists only
-# in a `metal` build.
-[[example]]
-name = "ffi_smoke"
-required-features = ["metal"]

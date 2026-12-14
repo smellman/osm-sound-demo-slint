@@ -1,45 +1,43 @@
-//! Headless MapLibre Native rendering, driven from a dedicated thread.
+//! Headless MapLibre rendering with mln-rs, driven from a dedicated thread.
 //!
 //! Adapted from the Rust reference implementation in
 //! <https://github.com/maplibre/maplibre-native-slint>, extended with the
 //! sound-reactive 3D building layers of the original web demo.
 //!
-//! The map runs in MapLibre Native's *continuous* mode, which keeps the map
-//! alive between frames. The still (`renderStill`) mode re-renders from scratch
-//! and re-lays out the building tiles on every change to the layer set, which
-//! costs about 40 ms a frame here; continuous mode does the same work in under
-//! 8 ms (see `report_static_vs_continuous`).
+//! The map runs in *continuous* mode, which keeps the map alive between
+//! frames, so changing a layer's paint costs a property set rather than a
+//! fresh layout of every building tile.
 //!
-//! MapLibre Native runs on worker threads of its own and hands back events,
-//! frame results and completions from them. Reading frames back and — on
-//! OpenGL — servicing the render session's driver work still has to happen on
-//! the thread whose graphics context the session shares, so the renderer lives
-//! on its own thread: the UI thread only posts commands and picks up finished
-//! frames.
+//! mln-rs drives a map on the thread that owns it — style loading, tile
+//! layout and drawing are all calls made from that thread — while its network
+//! and tile work runs on threads of its own. So the map lives on its own
+//! thread: the UI thread only posts commands and picks up finished frames.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::wave::{self, Wave};
-use maplibre_native_ffi::{
-    AnimationOptions, BoundOptions, Camera, CameraOptions, CameraTransitionHandler, CameraUpdate,
-    CameraUpdateMode, FrameDemand, FrameDemandFlag, LatLng, LogicalExtent, MapHandle, MapMode,
-    MapOptions, MapTileOptions, NativeFuture, RenderDriverKind, RenderFrameResult, RenderResult,
-    RenderSessionAttachOptions, RenderSessionHandle, RuntimeEvent, RuntimeEventFlag,
-    RuntimeEventHandler, RuntimeEventType, RuntimeHandle, RuntimeOptions, TileLodMode, Wake,
+use mln_rs::mln_engine::camera::{
+    AnimationOptions, BoundOptions, Camera, CameraCommandId, CameraOptions, CameraUpdate,
+    CameraUpdateMode,
 };
-#[cfg(feature = "opengl")]
-use maplibre_native_ffi::{
-    EglContextDescriptor, OpenGlContextDescriptor, OpenGlContextDescriptorData,
-    OpenGlContextOwnership, OpenGlOwnedTextureDescriptor,
+use mln_rs::mln_engine::map::MapEvent;
+use mln_rs::mln_style::geo::LatLng;
+use mln_rs::mln_style::size::Size as MapSize;
+#[cfg(shared_frames)]
+use mln_rs::{AcquiredFrame, BorrowedRing, ConsumerSync, Device, GpuSync, SyncKind, SyncKinds};
+use mln_rs::{
+    Context, ContextOptions, DemandMode, FrameDisposition, FrameResult, LogicalExtent, Map,
+    MapOptions, MapTarget, TileOptions,
 };
+#[cfg(shared_frames)]
+use slint::wgpu_30::wgpu;
 
 use crate::Size;
 use crate::audio::BINS;
@@ -102,11 +100,11 @@ fn default_style_url() -> Option<String> {
 }
 
 /// Starts loading a style: the one at `url`, or the bundled one when there is
-/// none.
-fn set_style(map: &MapHandle, url: Option<&str>) -> maplibre_native_ffi::Result<()> {
+/// none. A style that fails to load reports it through the map's events.
+fn set_style(map: &mut Map, url: Option<&str>) {
     match url {
-        Some(url) => map.discarding().set_style_url(url),
-        None => map.discarding().set_style_json(&bundled_style()),
+        Some(url) => map.load_style_url(url),
+        None => map.load_style_json(&bundled_style()),
     }
 }
 
@@ -123,13 +121,13 @@ const BUILDING_COLOR: &str = "#aaa";
 const PALETTE_SATURATION: f64 = 72.0;
 const PALETTE_LIGHTNESS: f64 = 55.0;
 
-/// How many zoom levels above the current one MapLibre Native may fetch a
-/// coarse parent tile from, to cover ground that has no tile yet.
+/// How many zoom levels below the current one the map also loads tiles for,
+/// so it has a coarse map to show over ground whose own tiles have not arrived.
 ///
 /// `OSM_SOUND_DEMO_PREFETCH` overrides it; `0` turns prefetching off, which is
-/// how to A/B what it costs. `None` leaves MapLibre Native's own default alone.
-fn prefetch_zoom_delta() -> Option<u32> {
-    static DELTA: OnceLock<Option<u32>> = OnceLock::new();
+/// how to A/B what it costs. `None` leaves the map's own default alone.
+fn prefetch_zoom_delta() -> Option<u8> {
+    static DELTA: OnceLock<Option<u8>> = OnceLock::new();
     *DELTA.get_or_init(|| {
         std::env::var("OSM_SOUND_DEMO_PREFETCH")
             .ok()
@@ -137,30 +135,35 @@ fn prefetch_zoom_delta() -> Option<u32> {
     })
 }
 
-/// How MapLibre Native picks the zoom of the tiles it draws.
+/// How far a tile's zoom may be from the one its size on screen calls for.
 ///
-/// `Distance` draws coarser tiles the further they are from the camera. The
-/// default draws every visible tile at the camera's zoom, which at the pitch this
-/// app sits at fills the ground up to the horizon with z16 tiles: about a third
-/// of the frame rate goes on detail too far away to read, and it shows as noise
-/// along the horizon. At 70° and 960x640 a frame takes 11 ms with `Distance`
-/// against 32 ms without, on OpenGL; the foreground is identical.
+/// At 0 every tile loads at the zoom its size on screen calls for, so tiles
+/// get coarser the further they are from the camera. mln-rs's own default,
+/// 2.5, keeps tiles at the camera's zoom much further out: at the pitch this
+/// app sits at that fills the ground up to the horizon with buildings too far
+/// away to read, and on an AMD Barcelo at 1920x1200 the window showed about
+/// 40 fps playing against about 120 at 0. The buildings stop short of the
+/// horizon at 0, as they did with maplibre-native-ffi's distance LOD.
 ///
-/// `OSM_SOUND_DEMO_TILE_LOD=default` puts MapLibre Native's own mode back, which
-/// is how to A/B it.
-fn tile_lod_mode() -> TileLodMode {
-    static MODE: OnceLock<TileLodMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+/// `OSM_SOUND_DEMO_TILE_LOD` overrides it with a number, or with `default`,
+/// which keeps every tile at the camera's zoom; that is how to A/B it.
+fn lod_zoom_tolerance() -> f64 {
+    static TOLERANCE: OnceLock<f64> = OnceLock::new();
+    *TOLERANCE.get_or_init(|| {
         match std::env::var("OSM_SOUND_DEMO_TILE_LOD")
             .ok()
             .as_deref()
             .map(str::trim)
         {
-            Some("default") => TileLodMode::Default,
-            _ => TileLodMode::Distance,
+            Some("default") => f64::from(u8::MAX),
+            Some(value) => value.parse().unwrap_or(LOD_ZOOM_TOLERANCE),
+            None => LOD_ZOOM_TOLERANCE,
         }
     })
 }
+
+/// See [`lod_zoom_tolerance`].
+const LOD_ZOOM_TOLERANCE: f64 = 0.0;
 
 /// The pitch the map opens at, matching the web demo.
 const DEFAULT_PITCH: f64 = 70.0;
@@ -175,7 +178,7 @@ const MAX_BUILDING_HEIGHT: f64 = 200.0;
 
 /// How many height slices the skyline is cut into, and so how many extrusion
 /// layers the style carries. Every one of them is created once and then kept:
-/// changing the layer set is what makes MapLibre Native re-run tile layout for
+/// changing the layer set is what makes the map re-run tile layout for
 /// the building source, and the coarser modes below hide layers rather than
 /// remove them.
 ///
@@ -209,17 +212,13 @@ pub const SLICE_MODES: [usize; 2] = [16, 64];
 const HEIGHT_EPSILON: f64 = 2.0;
 const HUE_EPSILON: f64 = 4.0;
 
-/// How long the render thread waits for a command before turning the runtime
-/// anyway, so in-flight tile requests keep progressing while the map is idle.
-const IDLE_TICK: Duration = Duration::from_millis(16);
-
-/// How long each runtime pump may block waiting for work. Short, because the
-/// thread has a frame to draw afterwards.
+/// How long the timing probes let the map catch up between frames.
+#[cfg(test)]
 const PUMP_BUDGET: Duration = Duration::from_millis(2);
 
 /// Where `Engine::render` spends a frame, summed in nanoseconds for
-/// `report_frame_phases`: waiting for the session to draw, reading the
-/// texture back, and copying it into the buffer handed to Slint.
+/// `report_frame_phases`: drawing, reading the texture back, and copying it
+/// into the buffer handed to Slint.
 #[cfg(test)]
 static PHASE_NANOS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const PHASE_WAIT: usize = 0;
@@ -240,16 +239,15 @@ fn phase(index: usize, started: &mut Instant) {
 const MIN_ZOOM: f64 = 0.0;
 const MAX_ZOOM: f64 = 22.0;
 const MIN_PITCH: f64 = 0.0;
-/// The web demo allowed up to 85°. MapLibre Native clamps at 60 unless the
-/// bound is raised first, which `Engine::ensure_map` does — asking for more
-/// without that silently gives 60 back.
+/// The web demo allowed up to 85°. The map clamps at 60 unless the bound is
+/// raised first, which `Engine::ensure_map` does — asking for more without that
+/// silently gives 60 back.
 const MAX_PITCH: f64 = 85.0;
 const MAX_ABS_LAT: f64 = 85.0;
 const WHEEL_STEP: f64 = 0.5;
 const DOUBLE_CLICK_STEP: f64 = 1.0;
 
-/// Fly-to duration. MapLibre Native picks one from the distance when none is
-/// given, which is what the web demo's `flyTo` did; `MAPLIBRE_FLY_MS` overrides
+/// Fly-to duration. The map picks one from the distance when none is given, which is what the web demo's `flyTo` did; `MAPLIBRE_FLY_MS` overrides
 /// it, as the Raspberry Pi port's knob of the same name does for slow GPUs.
 fn fly_duration_ms() -> Option<f64> {
     std::env::var("MAPLIBRE_FLY_MS")
@@ -318,7 +316,7 @@ enum Command {
     Resize(u32, u32),
     Style(String),
     Camera(MapCamera),
-    /// Hand the camera to MapLibre Native and let it fly there itself.
+    /// Hand the camera to the map and let it fly there itself.
     FlyTo {
         camera: MapCamera,
         duration_ms: Option<f64>,
@@ -335,10 +333,15 @@ enum Command {
     /// Cut the buildings into rings around this centre, longitude first,
     /// instead of into height slices; `None` goes back to the slices.
     Wave(Option<(f64, f64)>),
-    /// Stop sharing frames and read them back instead: the window turned out
-    /// not to be drawn on a device that can take them.
+    /// The window's device, which the map renders on from now on.
     #[cfg(shared_frames)]
-    ReadBack,
+    Gpu(super::shared::Gpu),
+    /// The UI is done with a frame of a ring.
+    #[cfg(shared_frames)]
+    Release {
+        ring: u64,
+        slot: usize,
+    },
 }
 
 /// The style's light, which the web demo animated with `map.setLight`.
@@ -465,9 +468,9 @@ impl CameraController {
 /// UI-thread handle to the map. Every mutation is forwarded to the render
 /// thread; finished frames are picked up with [`MapLibre::take_frame`].
 pub struct MapLibre {
-    /// `None` once shutdown has started, which is what tells the render thread
-    /// to return.
-    commands: Option<Sender<Command>>,
+    /// Where commands go; closing it is what tells the render thread to
+    /// return.
+    inbox: Arc<Inbox>,
     render_thread: Option<JoinHandle<()>>,
     frames: Receiver<Frame>,
     /// Frames the render thread has finished, whether or not the UI picked them
@@ -489,13 +492,11 @@ pub struct MapLibre {
     /// Puts shared frames on screen and hands them back once drawn.
     #[cfg(shared_frames)]
     bridge: Rc<RefCell<super::shared::Bridge>>,
-    #[cfg(shared_frames)]
-    read_back_requested: bool,
 }
 
 impl MapLibre {
     fn new(size: (u32, u32), share: bool, on_frame: impl Fn() + Send + 'static) -> Self {
-        let (commands, command_rx) = std::sync::mpsc::channel();
+        let inbox = Arc::new(Inbox::default());
         // A single slot: if the UI falls behind there is no point queueing stale
         // frames, the newest one is always the one worth showing.
         let (frame_tx, frames) = sync_channel(1);
@@ -504,12 +505,13 @@ impl MapLibre {
             .name("maplibre-render".to_owned())
             .spawn({
                 let rendered = Arc::clone(&rendered);
-                move || render_thread(size, share, command_rx, frame_tx, &rendered, &on_frame)
+                let inbox = Arc::clone(&inbox);
+                move || render_thread(size, share, inbox, frame_tx, &rendered, &on_frame)
             })
             .expect("spawning the map render thread");
 
         Self {
-            commands: Some(commands),
+            inbox,
             render_thread: Some(handle),
             frames,
             rendered,
@@ -522,50 +524,48 @@ impl MapLibre {
             pinch_from: None,
             #[cfg(shared_frames)]
             bridge: Rc::default(),
-            #[cfg(shared_frames)]
-            read_back_requested: false,
         }
     }
 
-    /// Lets shared frames reach `window`, which has to be told when each draw
-    /// is submitted before the frames it showed can be handed back.
+    /// Lets shared frames reach `window`: hands the map the window's device
+    /// once Slint has set it up, and learns when each draw is submitted, which
+    /// has to happen before the frames it showed can be handed back.
     pub fn attach_window(&self, window: &slint::Window) {
         #[cfg(shared_frames)]
-        super::shared::Bridge::attach(&self.bridge, window);
+        {
+            let inbox = Arc::clone(&self.inbox);
+            let drawn = Arc::clone(&self.inbox);
+            super::shared::Bridge::attach(
+                &self.bridge,
+                window,
+                move |gpu| inbox.send(Command::Gpu(gpu)),
+                // By now Slint has reconfigured the surface for the new size.
+                move || drawn.resume(),
+            );
+        }
         #[cfg(not(shared_frames))]
         let _ = window;
     }
 
-    /// Hands back frames whose session has been replaced; see
-    /// `Bridge::let_go_of_disposed`. Called on every tick, since the new
-    /// session cannot start until they are.
-    pub fn tidy_shared(&mut self) {
-        #[cfg(shared_frames)]
-        self.bridge.borrow_mut().let_go_of_disposed();
+    /// What the window's winit event filter calls on `Resized` and
+    /// `ScaleFactorChanged`: it keeps the map off the shared device until Slint
+    /// has drawn the window at its new size. Slint keeps a single filter a
+    /// window, so the app owns it; see `filter_window_events` in `app.rs`.
+    #[cfg(shared_frames)]
+    pub fn pause_for_resize(&self) -> impl Fn() + 'static {
+        let inbox = Arc::clone(&self.inbox);
+        move || inbox.pause()
     }
 
     /// The image to show for a shared frame, or `None` if it cannot be shown,
     /// in which case the frame is handed straight back.
     #[cfg(shared_frames)]
     pub fn show_shared(&mut self, frame: super::shared::SharedFrame) -> Option<slint::Image> {
-        let mut bridge = self.bridge.borrow_mut();
-        if bridge.refused() {
-            // Only once: the render thread stops sending them.
-            if !std::mem::replace(&mut self.read_back_requested, true) {
-                eprintln!("the window cannot sample shared frames; reading them back instead");
-                drop(bridge);
-                self.send(Command::ReadBack);
-            }
-            return None;
-        }
-        bridge.show(frame)
+        self.bridge.borrow_mut().show(frame)
     }
 
     fn send(&self, command: Command) {
-        // The render thread only goes away when the app is shutting down.
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
-        }
+        self.inbox.send(command);
     }
 
     fn push_camera(&mut self) {
@@ -629,7 +629,7 @@ impl MapLibre {
         self.send(Command::Resize(new_size.0, new_size.1));
     }
 
-    /// Hands the camera to MapLibre Native and lets it fly there.
+    /// Hands the camera to the map and lets it fly there.
     ///
     /// The map owns the camera until it lands: each frame reports where it got
     /// to, and [`MapLibre::take_frame`] follows along. Anything that moves the
@@ -848,14 +848,12 @@ impl MapLibre {
 
 impl Drop for MapLibre {
     fn drop(&mut self) {
-        // Dropping the sender is what ends the render thread's loop; waiting
-        // for it means MapLibre Native tears down its renderer and closes the
-        // tile cache properly instead of being cut off mid-write. It parks on a
-        // 16 ms timeout, so this returns promptly.
-        self.commands = None;
-        // Shared frames are handed back first, both the ones on screen and any
-        // still in the channel, or their session would never retire and the
-        // map's teardown would wait out its timeout for them.
+        // Closing the inbox is what ends the render thread's loop; waiting for
+        // it means the map tears down its renderer and closes the tile cache
+        // properly instead of being cut off mid-write.
+        self.inbox.close();
+        // The frames on screen go back too, or their textures would outlive
+        // the map that drew them.
         #[cfg(shared_frames)]
         self.bridge.borrow_mut().let_go_of_all();
         if let Some(handle) = self.render_thread.take() {
@@ -885,33 +883,40 @@ pub fn create_map(
     )))
 }
 
-/// How long a wait on MapLibre Native is allowed before it is given up on: a
-/// completion, a map coming up, or a frame the engine has asked for.
-const NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the render thread sleeps with nothing to do before looking again.
+/// Only a safety net: the map wakes the inbox whenever it has something new,
+/// and a scheduled repaint sets its own deadline.
+const IDLE_TICK: Duration = Duration::from_millis(250);
 
-/// The token that marks the first frame demand. Any value but `u64::MAX` will
-/// do; native hands it back with the demand's result.
-const FIRST_TOKEN: u64 = 1;
+/// How often the render thread polls the window's device for frames coming
+/// back while every texture of the ring is held.
+const STALL_POLL: Duration = Duration::from_millis(1);
 
-/// What MapLibre Native's threads hand the render thread, and the wake that
-/// tells it something has arrived.
+/// What reaches the render thread: the UI's commands, and wakes from the map
+/// for work it has finished on its own threads — a tile, a glyph, a style.
 ///
-/// Every callback the engine registers — the runtime's events, the end of a
-/// camera transition, the render session's frame and driver-work wakes, and the
-/// completion of a future the engine is waiting on — raises this, so the render
-/// thread can block on one thing.
+/// It also keeps the map off the window's device while the window resizes.
+/// wgpu waits for a device to go idle before it reconfigures a surface, and
+/// fails — panicking in Slint — if another thread submits work meanwhile; with
+/// frames shared, the map submits to the window's device all the time.
 #[derive(Default)]
 struct Inbox {
     state: Mutex<InboxState>,
     changed: Condvar,
+    /// The window is resizing: the map draws nothing until Slint has drawn
+    /// the window at its new size.
+    paused: AtomicBool,
+    /// Held while the map draws, so a pause can wait for a frame under way.
+    drawing: Mutex<()>,
 }
 
 #[derive(Default)]
 struct InboxState {
-    wakes: u64,
-    events: Vec<RuntimeEvent>,
-    /// The camera transitions that have ended, by transition id.
-    landed: Vec<u64>,
+    commands: Vec<Command>,
+    /// Something arrived since the render thread last waited.
+    woken: bool,
+    /// The UI has let go of the map: the app is shutting down.
+    closed: bool,
 }
 
 impl Inbox {
@@ -921,122 +926,118 @@ impl Inbox {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Records whatever `deliver` adds and wakes the render thread.
-    fn raise(&self, deliver: impl FnOnce(&mut InboxState)) {
+    fn send(&self, command: Command) {
         let mut state = self.lock();
-        deliver(&mut state);
-        state.wakes += 1;
+        state.commands.push(command);
+        state.woken = true;
         self.changed.notify_all();
     }
 
-    /// The wake count, read before looking at what a wake announces.
-    fn seen(&self) -> u64 {
-        self.lock().wakes
+    fn wake(&self) {
+        self.lock().woken = true;
+        self.changed.notify_all();
     }
 
-    /// Blocks until a wake arrives after `seen`, or `timeout` passes.
-    fn wait_past(&self, seen: u64, timeout: Duration) {
-        let state = self.lock();
-        let _ = self
-            .changed
-            .wait_timeout_while(state, timeout, |state| state.wakes == seen);
+    fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
     }
 
-    /// Whether events or landings are waiting to be picked up.
-    fn has_news(&self) -> bool {
-        let state = self.lock();
-        !state.events.is_empty() || !state.landed.is_empty()
-    }
-
-    fn take(&self) -> (Vec<RuntimeEvent>, Vec<u64>) {
+    /// Blocks until something arrives or `deadline` passes.
+    fn wait(&self, deadline: Instant) {
         let mut state = self.lock();
-        (
-            std::mem::take(&mut state.events),
-            std::mem::take(&mut state.landed),
-        )
-    }
-}
-
-impl std::task::Wake for Inbox {
-    fn wake(self: Arc<Self>) {
-        self.raise(|_| {});
-    }
-}
-
-/// A native wake that raises `inbox`.
-fn inbox_wake(inbox: &Arc<Inbox>) -> Wake {
-    let inbox = Arc::clone(inbox);
-    Wake::new(move || inbox.raise(|_| {}))
-}
-
-/// Who services the render session's driver work. OpenGL shares this thread's
-/// EGL context, so the work has to run here; Vulkan and Metal hand their device
-/// to the session, which drives itself on a library worker.
-#[cfg(feature = "opengl")]
-const DRIVER: RenderDriverKind = RenderDriverKind::CallerGraphicsThread;
-#[cfg(not(feature = "opengl"))]
-const DRIVER: RenderDriverKind = RenderDriverKind::CoreWorker;
-
-/// Runs whatever driver work the session has queued for this thread. A no-op
-/// for a session that drives itself.
-fn service(session: Option<&RenderSessionHandle>) {
-    if DRIVER == RenderDriverKind::CallerGraphicsThread
-        && let Some(session) = session
-        && let Err(error) = session.service_driver_work()
-    {
-        eprintln!("servicing the render session failed: {error}");
-    }
-}
-
-/// Waits for `future`, servicing the session's driver work meanwhile: on
-/// OpenGL a readback or an attachment only finishes when this thread runs it.
-/// Keeps one demand waiting for the map's next update; see `Engine::arm`.
-fn arm_demand(session: &RenderSessionHandle, armed: &mut Option<u64>, next_token: &mut u64) {
-    if armed.is_some() {
-        return;
-    }
-    let token = *next_token;
-    *next_token += 1;
-    let demand = FrameDemand {
-        flags: FrameDemandFlag::WAIT_FOR_UPDATE,
-        token,
-    };
-    match session.request_frame(&demand) {
-        Ok(()) => *armed = Some(token),
-        Err(error) => eprintln!("asking for a frame failed: {error}"),
-    }
-}
-
-fn drive<T>(
-    inbox: &Arc<Inbox>,
-    session: Option<&RenderSessionHandle>,
-    future: NativeFuture<T>,
-) -> Result<T, String> {
-    let waker = Waker::from(Arc::clone(inbox));
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    let deadline = Instant::now() + NATIVE_TIMEOUT;
-    loop {
-        let seen = inbox.seen();
-        if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
-            return result.map_err(|error| error.to_string());
+        while !state.woken && !state.closed {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
-        service(session);
-        let now = Instant::now();
-        if now >= deadline {
-            return Err("timed out".to_owned());
+        state.woken = false;
+    }
+
+    /// Keeps the map off the device from now on, waiting out a frame it has
+    /// under way.
+    #[cfg(shared_frames)]
+    fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        drop(
+            self.drawing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+    }
+
+    /// Lets the map draw again after a pause.
+    #[cfg(shared_frames)]
+    fn resume(&self) {
+        if self.paused.swap(false, Ordering::SeqCst) {
+            self.wake();
         }
-        inbox.wait_past(seen, deadline - now);
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Leave to draw, held until the frame is done, or `None` while paused.
+    fn draw(&self) -> Option<MutexGuard<'_, ()>> {
+        let guard = self
+            .drawing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (!self.paused()).then_some(guard)
+    }
+
+    /// The commands that have arrived, and whether the inbox has closed.
+    fn take(&self) -> (Vec<Command>, bool) {
+        let mut state = self.lock();
+        (std::mem::take(&mut state.commands), state.closed)
     }
 }
 
-/// Owns the MapLibre Native runtime, map and render session for the lifetime of
-/// the render thread. The handles themselves may be used from any thread, but
-/// the session's driver work and readback belong to this one.
+/// The map, with what the engine has done to its style.
+struct Live {
+    map: Map,
+    /// The band layers exist and can be updated in place.
+    layers: bool,
+    /// The style has finished loading, so its sources exist and layers
+    /// referring to them can be added.
+    style_loaded: bool,
+    /// The style's own light, which the music's colour and intensity are laid
+    /// over, read once the style has loaded.
+    style_light: serde_json::Map<String, serde_json::Value>,
+    /// The camera command flying the map, while one is.
+    flight: Option<CameraCommandId>,
+}
+
+#[cfg(shared_frames)]
+type SharedSlot = Option<super::shared::SharedFrame>;
+#[cfg(not(shared_frames))]
+type SharedSlot = ();
+
+/// The ring of textures the map renders into on the window's device.
+#[cfg(shared_frames)]
+struct Ring {
+    /// Tells a frame handed back from this ring from one of a ring replaced
+    /// since.
+    id: u64,
+    textures: Vec<wgpu::Texture>,
+    /// The frames the UI holds, by slot.
+    held: Vec<Option<AcquiredFrame>>,
+}
+
+/// Owns the map for the lifetime of the render thread. mln-rs drives a map
+/// on the thread that owns it, so everything the map does — loading the
+/// style, laying out tiles, drawing — is called from here, while its network
+/// and tile work runs on threads of its own.
 struct Engine {
-    runtime: Option<RuntimeHandle>,
-    map: Option<Attached>,
-    cache: PathBuf,
+    context: Option<Context>,
+    map: Option<Live>,
     size: (u32, u32),
     /// `None` is the bundled style.
     style_url: Option<String>,
@@ -1054,7 +1055,7 @@ struct Engine {
     slices: usize,
     wave: Option<(f64, f64)>,
     applied_layout: Option<Layout>,
-    /// The transition the map is running, if any.
+    /// The flight the map is running, if any.
     flight_id: Option<u64>,
     /// The last fly-to taken on, kept after `flight_id` is cleared so a frame
     /// can still say which flight it belongs to.
@@ -1064,76 +1065,42 @@ struct Engine {
     /// Report the camera with the next frame even though nothing is flying,
     /// so the UI picks up where a flight ended.
     report_camera: bool,
-    /// What the style's sources say has to be credited, and whether the UI has
-    /// been told. A source carries this in its TileJSON, which arrives after
-    /// the style itself, so it is looked for until it turns up.
+    /// What the style's sources say has to be credited. A source carries this
+    /// in its TileJSON, which arrives after the style itself, so it is looked
+    /// for until it turns up.
     attribution: Option<String>,
     attribution_attempts: u32,
     /// Something the UI asked for has not been drawn yet.
     dirty: bool,
-    /// Where MapLibre Native's threads leave what they have for this one.
+    /// The last frame said the map changes without new commands: a transition
+    /// runs, or symbols are fading in.
+    animating: bool,
+    /// Every texture of the ring is held by the UI, so there is nowhere to
+    /// draw until one comes back.
+    stalled: bool,
     inbox: Arc<Inbox>,
-    /// A frame the session has drawn and this thread has not read back yet.
-    ///
-    /// The map publishes an update whenever it has something new to show —
-    /// tiles arriving, a transition stepping — and the demand kept armed in
-    /// [`Engine::arm`] draws it, so this is how the map says it wants a frame.
-    ready: Option<RenderFrameResult>,
-    /// The token of the frame demand waiting for the map's next update.
-    armed: Option<u64>,
-    next_token: u64,
     /// Reused between frames; the read-back is the same size every time.
     pixels: Vec<u8>,
-    /// Render into a ring of images the window's device shares, rather than
-    /// reading frames back.
+    /// Render into a ring on the window's device once it is known, rather
+    /// than reading frames back.
     #[cfg_attr(not(shared_frames), allow(dead_code))]
     share: bool,
-    /// Rings of disposed sessions, kept until those sessions have retired.
     #[cfg(shared_frames)]
-    retired: Vec<(Arc<super::shared::Ring>, Instant)>,
-    /// A map waiting for its old session to retire before it takes a new one.
+    gpu: Option<super::shared::Gpu>,
     #[cfg(shared_frames)]
-    unattached: Option<Unattached>,
+    ring: Option<Ring>,
 }
-
-#[cfg(shared_frames)]
-struct Unattached {
-    map: MapHandle,
-    layers: bool,
-    style_loaded: bool,
-    since: Instant,
-}
-
-/// A map with a render target attached. Kept together because the session is
-/// bound to the map, and a resize replaces both.
-struct Attached {
-    map: MapHandle,
-    session: RenderSessionHandle,
-    /// The band layers exist and can be updated in place.
-    layers: bool,
-    /// The style has finished loading, so its sources exist and layers
-    /// referring to them can be added.
-    style_loaded: bool,
-    /// The images the session renders into, when frames are shared.
-    #[cfg_attr(not(shared_frames), allow(dead_code))]
-    ring: SharedRing,
-}
-
-#[cfg(shared_frames)]
-type SharedRing = Option<Arc<super::shared::Ring>>;
-#[cfg(not(shared_frames))]
-type SharedRing = ();
-#[cfg(shared_frames)]
-type SharedSlot = Option<super::shared::SharedFrame>;
-#[cfg(not(shared_frames))]
-type SharedSlot = ();
 
 impl Engine {
+    #[cfg(test)]
     fn new(size: (u32, u32)) -> Self {
+        Self::with_inbox(size, Arc::default())
+    }
+
+    fn with_inbox(size: (u32, u32), inbox: Arc<Inbox>) -> Self {
         Self {
-            runtime: None,
+            context: None,
             map: None,
-            cache: cache_path(),
             size,
             style_url: default_style_url(),
             camera: MapCamera::default(),
@@ -1153,91 +1120,56 @@ impl Engine {
             attribution: None,
             attribution_attempts: 0,
             dirty: true,
-            inbox: Arc::new(Inbox::default()),
-            ready: None,
-            armed: None,
-            next_token: FIRST_TOKEN,
+            animating: false,
+            stalled: false,
+            inbox,
             pixels: Vec::new(),
             share: false,
             #[cfg(shared_frames)]
-            retired: Vec::new(),
+            gpu: None,
             #[cfg(shared_frames)]
-            unattached: None,
+            ring: None,
         }
     }
 
     fn apply(&mut self, command: Command) {
         match command {
             #[cfg(shared_frames)]
-            Command::ReadBack => {
+            Command::Gpu(gpu) => {
                 if self.share {
-                    self.share = false;
-                    if let Err(error) = self.reattach() {
-                        eprintln!("switching to reading frames back failed: {error}");
-                        self.map = None;
-                        self.applied = [None; SLICES];
-                        self.applied_light = None;
+                    self.gpu = Some(gpu);
+                    if let Err(error) = self.attach_ring() {
+                        eprintln!(
+                            "rendering on the window's device failed: {error}; reading frames back"
+                        );
+                        self.gpu = None;
                     }
                     self.mark_dirty();
                 }
             }
+            #[cfg(shared_frames)]
+            Command::Release { ring, slot } => self.release(ring, slot),
             Command::Resize(width, height) => {
                 if self.size != (width, height) {
                     self.size = (width, height);
-                    // Resize the session rather than rebuilding the map: that
-                    // keeps the renderer, the tile pyramid and — the reason
-                    // this matters — the loaded style. Rebuilding re-fetched
-                    // the style from its URL, so resizing the window with no
-                    // network left the map blank.
-                    // The session sizes the map to its target, so this is all
-                    // a resize takes.
-                    #[cfg(shared_frames)]
-                    let shared = self
-                        .map
-                        .as_ref()
-                        .is_some_and(|attached| attached.ring.is_some());
-                    #[cfg(not(shared_frames))]
-                    let shared = false;
-                    #[cfg(shared_frames)]
-                    if shared && let Err(error) = self.reattach() {
-                        eprintln!("replacing the shared render target failed: {error}");
-                        self.map = None;
-                        self.applied = [None; SLICES];
-                        self.applied_light = None;
-                    }
-                    // Waited for, so the session's generation has moved on before
-                    // anything else is read from it: `collect_results` then
-                    // tells the frames drawn before the resize by theirs.
-                    if !shared
-                        && let Some(attached) = &self.map
-                        && let Err(error) = attached
-                            .session
-                            .resize(LogicalExtent::new(width, height, 1.0))
-                            .map_err(|error| error.to_string())
-                            .and_then(|resized| {
-                                drive(&self.inbox, Some(&attached.session), resized)
-                            })
-                    {
+                    // Resize the target rather than rebuilding the map: that
+                    // keeps the renderer, the tiles and the loaded style.
+                    if let Err(error) = self.resize_target() {
                         eprintln!("resizing the render target failed: {error}");
-                        // Fall back to a rebuild, which at least recovers when
-                        // the network is there.
                         self.map = None;
                         self.applied = [None; SLICES];
                         self.applied_light = None;
                     }
-                    self.ready = None;
                     self.mark_dirty();
                 }
             }
             Command::Style(url) => {
                 if self.style_url.as_deref() != Some(url.as_str()) {
                     self.style_url = Some(url);
-                    if let Some(attached) = &mut self.map {
-                        if let Err(error) = set_style(&attached.map, self.style_url.as_deref()) {
-                            eprintln!("style load failed: {error}");
-                        }
-                        attached.layers = false;
-                        attached.style_loaded = false;
+                    if let Some(live) = &mut self.map {
+                        set_style(&mut live.map, self.style_url.as_deref());
+                        live.layers = false;
+                        live.style_loaded = false;
                         self.applied_light = None;
                         self.applied_palette = None;
                         self.applied_layout = None;
@@ -1252,10 +1184,10 @@ impl Engine {
                 // An absolute camera is the UI taking the wheel back, so a
                 // flight in the air gives way rather than fighting it.
                 if self.flight_id.take().is_some()
-                    && let Some(attached) = &self.map
-                    && let Err(error) = attached.map.discarding().cancel_transitions()
+                    && let Some(live) = &mut self.map
                 {
-                    eprintln!("cancelling the fly-to failed: {error}");
+                    live.map.cancel_transitions();
+                    live.flight = None;
                 }
                 if self.camera != camera {
                     self.camera = camera;
@@ -1313,231 +1245,176 @@ impl Engine {
 
     /// Whether another frame is worth rendering.
     fn wants_frame(&self) -> bool {
-        self.dirty || self.ready.is_some()
+        if self.stalled || self.inbox.paused() {
+            return false;
+        }
+        self.dirty
+            || self.animating
+            || self.map.as_ref().is_some_and(|live| {
+                live.map.has_pending_update()
+                    || live.map.repaint_at().is_some_and(|at| at <= Instant::now())
+            })
     }
 
-    /// Picks up what MapLibre Native's threads have delivered — events, a
-    /// finished flight, a drawn frame — waiting up to `timeout` for a frame or
-    /// an event if none is there yet.
+    /// When the render thread has to look again with nothing arriving: the
+    /// map's next scheduled repaint, or the idle tick.
+    fn next_deadline(&self) -> Instant {
+        // A pause ends with a wake, but the poll a stall needs does not.
+        if self.stalled {
+            return Instant::now() + STALL_POLL;
+        }
+        let idle = Instant::now() + IDLE_TICK;
+        self.map
+            .as_ref()
+            .and_then(|live| live.map.repaint_at())
+            .map_or(idle, |at| at.min(idle))
+    }
+
+    /// Takes in what the map has done on its own since the last pass — the
+    /// style loading, a flight landing — waiting up to `timeout` for the map
+    /// to have something to draw if it has nothing yet.
     fn pump(&mut self, timeout: Option<Duration>) {
         if self.map.is_none() {
             return;
         }
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        loop {
-            let seen = self.inbox.seen();
-            self.collect_results();
-            if self.ready.is_some() || self.inbox.has_news() {
-                break;
-            }
-            let Some(deadline) = deadline else { break };
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            self.inbox.wait_past(seen, deadline - now);
+        #[cfg(shared_frames)]
+        if self.stalled
+            && let Some(gpu) = &self.gpu
+        {
+            // The UI hands a frame back from a callback that runs when the
+            // device is polled, and it polls only when it draws — which,
+            // with every texture of the ring held, it may be waiting on the
+            // map to do. Polling here as well runs the callbacks either way.
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
         }
-
-        let (events, landed) = self.inbox.take();
-        let Some(attached) = &self.map else { return };
-        let source = attached.map.id();
-        let style_loaded = events.iter().any(|event| {
-            event.source == source && event.r#type == RuntimeEventType::MapStyleLoaded
-        });
-        let landed = self.flight_id.is_some_and(|id| landed.contains(&id));
-        self.collect_attribution();
+        if let Some(timeout) = timeout
+            && !self.wants_frame()
+        {
+            self.inbox.wait(Instant::now() + timeout);
+        }
+        let Some(live) = &mut self.map else { return };
+        live.map.process_events();
+        let style_loaded = live
+            .map
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, MapEvent::StyleLoaded));
+        // Every camera command ends with one, the jumps included, and the
+        // drain takes them all whether or not the flight's is among them.
+        let flight = live.flight;
+        let landed = live
+            .map
+            .drain_command_ends()
+            .any(|end| Some(end.command) == flight);
         if landed {
+            live.flight = None;
             self.flight_id = None;
-            // Take the camera the flight ended on before the next jump: otherwise
-            // the next frame pins the map back to the last position sampled
-            // mid-flight.
-            if let Some(attached) = &self.map {
-                match attached
-                    .map
-                    .get_camera()
-                    .map_err(|error| error.to_string())
-                    .and_then(|query| drive(&self.inbox, None, query))
-                {
-                    Ok(reported) => self.camera = MapCamera::reported(&reported.camera),
-                    Err(error) => eprintln!("reading the camera after the fly-to failed: {error}"),
-                }
-            }
+            // Take the camera the flight ended on before the next jump:
+            // otherwise the next frame pins the map back to the last position
+            // drawn mid-flight.
+            self.camera = MapCamera::reported(&live.map.camera());
             self.report_camera = true;
             // One more frame, so the UI sees `flying: false` and stops waiting.
             self.dirty = true;
         }
-        if style_loaded && let Some(attached) = &mut self.map {
-            attached.style_loaded = true;
+        if style_loaded {
+            live.style_loaded = true;
+            live.style_light = style_light(&live.map);
             // The style's sources exist now, so the band layers can go on.
             self.dirty = true;
         }
-    }
-
-    /// Runs the session's driver work and takes the frames it has finished,
-    /// keeping the newest one drawn, then re-arms the demand.
-    fn collect_results(&mut self) {
-        let Some(attached) = &self.map else { return };
-        service(Some(&attached.session));
-        let results = match attached.session.drain_frame_results() {
-            Ok(results) => results,
-            Err(error) => {
-                eprintln!("draining frame results failed: {error}");
-                return;
-            }
-        };
-        // A frame drawn before the session's target last changed — a demand
-        // armed before a resize can finish after it — has nothing left to
-        // read back: the session answers with INVALID_STATE.
-        let generation = if results.is_empty() {
-            0
-        } else {
-            match attached.session.get_snapshot() {
-                Ok(snapshot) => snapshot.generation,
-                Err(error) => {
-                    eprintln!("reading the render session's state failed: {error}");
-                    0
-                }
-            }
-        };
-        for result in results {
-            if self.armed == Some(result.token) {
-                self.armed = None;
-            }
-            if result.disposition != RenderResult::Rendered || result.generation < generation {
-                continue;
-            }
-            // A paint transition still running. A camera transition does not set
-            // this: the map publishes an update for each of its frames instead.
-            if result.needs_repaint
-                && let Err(error) = attached.map.discarding().request_repaint()
-            {
-                eprintln!("asking for a repaint failed: {error}");
-            }
-            self.ready = Some(result);
-        }
-        // A frame waiting to be read back holds the next demand back: driver
-        // work runs in order, so a demand armed now could draw a whole frame
-        // ahead of the readback that render() is about to ask for. render()
-        // arms it once the readback is queued.
-        if self.ready.is_none() {
-            self.arm();
-        }
-    }
-
-    /// Keeps one demand waiting for the map's next update, so every update the
-    /// map publishes gets drawn without this thread having to ask each time.
-    fn arm(&mut self) {
-        let Some(attached) = &self.map else { return };
-        arm_demand(&attached.session, &mut self.armed, &mut self.next_token);
-    }
-
-    /// Waits for the session to draw a frame.
-    fn wait_for_frame(&mut self) -> Option<RenderFrameResult> {
-        let deadline = Instant::now() + NATIVE_TIMEOUT;
-        loop {
-            let seen = self.inbox.seen();
-            self.collect_results();
-            if let Some(result) = self.ready.take() {
-                return Some(result);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                eprintln!("the map drew no frame in {NATIVE_TIMEOUT:?}");
-                return None;
-            }
-            self.inbox.wait_past(seen, deadline - now);
-        }
+        self.collect_attribution();
     }
 
     /// Renders one frame, first bringing the band layers up to date.
     fn render(&mut self) -> Option<Frame> {
+        let inbox = Arc::clone(&self.inbox);
+        let _drawing = inbox.draw()?;
         self.ensure_map()?;
-        // Only on a change: every command publishes a map update, which the
-        // armed demand then draws, so sending them unconditionally would keep
-        // the map drawing forever.
-        if self.dirty {
+        // Only on a change: every one of these is a map update, which is drawn,
+        // so sending them unconditionally would keep the map drawing forever.
+        let forced = self.dirty;
+        if forced {
             self.sync_bands();
             self.sync_light();
             self.sync_camera();
-            // A frame was asked for, so make sure there is an update to draw
-            // even when nothing above changed what the map shows.
-            if let Some(attached) = &self.map
-                && let Err(error) = attached.map.discarding().request_repaint()
-            {
-                eprintln!("asking for a repaint failed: {error}");
-            }
-            // Anything already drawn predates the change.
-            self.ready = None;
         }
         // Carried on every frame rather than announced once: a frame is allowed
-        // to be dropped or superseded, and a one-shot riding on one that was
-        // would be lost for good.
+        // to be dropped, and a one-shot riding on one that was would be lost
+        // for good.
         let attribution = self.attribution.clone();
 
         let mut clock = Instant::now();
-        let result = match self.ready.take() {
-            Some(result) => result,
-            None => {
-                let Some(result) = self.wait_for_frame() else {
-                    self.dirty = false;
-                    return None;
-                };
-                result
-            }
+        let mode = if forced {
+            DemandMode::Force
+        } else {
+            DemandMode::IfChanged
         };
-
+        let live = self.map.as_mut()?;
+        let result = live.map.render(mode);
+        self.dirty = false;
         phase(PHASE_WAIT, &mut clock);
-        #[cfg(shared_frames)]
-        if let Some(ring) = self.map.as_ref()?.ring.clone() {
-            let shared = self.acquire_shared(ring);
-            self.dirty = false;
-            let shared = shared?;
-            return Some(self.finish_frame(&result, attribution, Vec::new(), Some(shared)));
-        }
-        let attached = self.map.as_ref()?;
-        let read = attached.session.read_texture();
-        // Queued behind the readback, so the next frame draws while this one is
-        // copied out and handed to Slint rather than ahead of the readback.
-        arm_demand(&attached.session, &mut self.armed, &mut self.next_token);
-        let readback = match read
-            .map_err(|error| error.to_string())
-            .and_then(|read| drive(&self.inbox, Some(&attached.session), read))
-        {
-            Ok(readback) => readback,
+        let result = match result {
+            Ok(result) => result,
             Err(error) => {
-                eprintln!("reading the frame back failed: {error}");
-                self.dirty = false;
+                eprintln!("rendering a frame failed: {error}");
+                self.animating = false;
                 return None;
             }
         };
+        match result.disposition {
+            FrameDisposition::Rendered => {}
+            // Every texture of the ring is on screen or waiting for the GPU:
+            // try again once the UI hands one back.
+            FrameDisposition::TargetNotReady => {
+                self.stalled = cfg!(shared_frames) && self.ring_attached();
+                self.dirty = forced;
+                return None;
+            }
+            FrameDisposition::Failed => {
+                eprintln!("the render target failed");
+                self.animating = false;
+                return None;
+            }
+            FrameDisposition::NoUpdate | FrameDisposition::Superseded => {
+                self.animating = false;
+                return None;
+            }
+        }
+        self.animating = result.needs_repaint;
 
-        self.dirty = false;
+        #[cfg(shared_frames)]
+        if self.ring_attached() {
+            let shared = self.acquire_shared()?;
+            return Some(self.finish_frame(&result, attribution, Vec::new(), Some(shared)));
+        }
+
+        let live = self.map.as_mut()?;
+        let image = match live.map.read_pixels() {
+            Ok(image) => image,
+            Err(error) => {
+                eprintln!("reading the frame back failed: {error}");
+                return None;
+            }
+        };
         phase(PHASE_READ, &mut clock);
 
         // Slint builds the pixel buffer from the reported dimensions, so a
         // mismatch would panic the UI thread rather than show a bad frame.
         let (width, height) = self.size;
-        let info = readback.info;
-        let row = width as usize * 4;
-        let stride = info.stride as usize;
-        if (info.width, info.height) != (width, height)
-            || stride < row
-            || readback.data.len() < stride * height as usize
+        let size = image.size;
+        if (size.width, size.height) != (width, height)
+            || image.data.len() < (width * height * 4) as usize
         {
             eprintln!(
-                "skipping a frame: read back {}x{} (stride {stride}), expected {width}x{height}",
-                info.width, info.height
+                "skipping a frame: read back {}x{}, expected {width}x{height}",
+                size.width, size.height
             );
             return None;
         }
-        self.pixels.resize(row * height as usize, 0);
-        for (target, source) in self
-            .pixels
-            .chunks_exact_mut(row)
-            .zip(readback.data.chunks(stride))
-        {
-            target.copy_from_slice(&source[..row]);
-        }
+        self.pixels.clear();
+        self.pixels
+            .extend_from_slice(&image.data[..(width * height * 4) as usize]);
         phase(PHASE_COPY, &mut clock);
 
         Some(self.finish_frame(
@@ -1552,7 +1429,7 @@ impl Engine {
     /// was drawn with.
     fn finish_frame(
         &mut self,
-        result: &RenderFrameResult,
+        result: &FrameResult,
         attribution: Option<String>,
         rgba: Vec<u8>,
         shared: SharedSlot,
@@ -1561,16 +1438,19 @@ impl Engine {
         // can follow. `flying` also tells the UI when it has landed.
         //
         // The landing frame needs `report_camera` to carry it: `flight_id` is
-        // cleared when the transition's end handler fires, which is picked up
-        // in the pump before this render, so `flying` is already false here.
-        // Without it the UI's last sample stays the mid-flight one — short of
-        // the destination, and visibly so in the zoom, which is what the map is
-        // still easing when the last airborne frame is drawn.
+        // cleared when the flight's end is picked up in the pump before this
+        // render, so `flying` is already false here. Without it the UI's last
+        // sample stays the mid-flight one — short of the destination, and
+        // visibly so in the zoom.
         //
         // The camera is the one this frame drew, so it matches the picture.
         let flying = self.flight_id.is_some();
         let report = flying || std::mem::take(&mut self.report_camera);
-        let camera = report.then(|| MapCamera::reported(&result.view.camera));
+        let camera = result
+            .view
+            .as_ref()
+            .filter(|_| report)
+            .map(|view| MapCamera::reported(&view.camera));
         if let Some(camera) = camera {
             self.camera = camera;
         }
@@ -1591,124 +1471,165 @@ impl Engine {
         }
     }
 
-    /// Takes the newest frame the session drew into the shared ring, handing
-    /// back any older ones nobody will show, and arms the next demand.
+    /// Whether the map renders into a ring on the window's device.
+    fn ring_attached(&self) -> bool {
+        #[cfg(shared_frames)]
+        return self.ring.is_some();
+        #[cfg(not(shared_frames))]
+        false
+    }
+
+    /// Takes the frame just drawn into the ring and holds it for the UI,
+    /// which hands it back by dropping it.
     #[cfg(shared_frames)]
-    fn acquire_shared(
-        &mut self,
-        ring: Arc<super::shared::Ring>,
-    ) -> Option<super::shared::SharedFrame> {
-        use super::shared::SharedFrame;
-        let attached = self.map.as_ref()?;
-        let mut newest: Option<SharedFrame> = None;
-        loop {
-            match attached.session.acquire_frame() {
-                Ok(Some(handle)) => {
-                    let slot = handle.view().and_then(|view| super::shared::slot(&view));
-                    let slot = match slot {
-                        Ok(slot) => slot as usize,
-                        Err(error) => {
-                            eprintln!("reading a frame's slot failed: {error}");
-                            if let Err((_, error)) = handle.release(None) {
-                                eprintln!("releasing a map frame failed: {error}");
-                            }
-                            continue;
-                        }
-                    };
-                    // An older one is replaced, and dropping it releases it.
-                    newest = Some(SharedFrame::new(Arc::clone(&ring), slot, handle));
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    eprintln!("acquiring a frame failed: {error}");
-                    break;
+    fn acquire_shared(&mut self) -> Option<super::shared::SharedFrame> {
+        let live = self.map.as_mut()?;
+        let ring = self.ring.as_mut()?;
+        let frame = match live.map.acquire_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!("acquiring a frame failed: {error}");
+                return None;
+            }
+        };
+        let slot = frame.slot();
+        let texture = ring.textures.get(slot)?.clone();
+        ring.held[slot] = Some(frame);
+        let (inbox, id) = (Arc::clone(&self.inbox), ring.id);
+        Some(super::shared::SharedFrame::new(texture, move || {
+            inbox.send(Command::Release { ring: id, slot });
+        }))
+    }
+
+    /// Hands a slot the UI has finished with back to the map. The UI only
+    /// lets go once the GPU has finished sampling it, so the map can draw into
+    /// it straight away.
+    #[cfg(shared_frames)]
+    fn release(&mut self, ring: u64, slot: usize) {
+        let (Some(live), Some(current)) = (&mut self.map, &mut self.ring) else {
+            return;
+        };
+        // A frame of a replaced ring: the map was done with it already.
+        if current.id != ring {
+            return;
+        }
+        let Some(frame) = current.held.get_mut(slot).and_then(Option::take) else {
+            return;
+        };
+        let sync = ConsumerSync::of(GpuSync::of(SyncKind::CpuComplete));
+        if let Err(error) = live.map.release_frame(frame, sync) {
+            eprintln!("handing a frame back failed: {}", error.error);
+        }
+        if std::mem::take(&mut self.stalled) {
+            self.dirty = true;
+        }
+    }
+
+    /// Starts rendering into a ring of textures on the window's device.
+    #[cfg(shared_frames)]
+    fn attach_ring(&mut self) -> Result<(), String> {
+        let (Some(live), Some(gpu)) = (&mut self.map, &self.gpu) else {
+            // `ensure_map` attaches it when it makes the map.
+            return Ok(());
+        };
+        let (textures, borrowed) = ring_textures(gpu, self.size);
+        let device = Device::webgpu(
+            gpu.instance.clone(),
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            RING_FORMAT,
+        );
+        live.map
+            .set_target(MapTarget::Borrowed {
+                size: MapSize::new(self.size.0, self.size.1),
+                ring: borrowed,
+                device,
+                // Skia draws on the very queue wgpu submits to, so a frame
+                // is drawn before the window samples it without the map
+                // waiting for the GPU: waiting held a frame at the window's
+                // full size to 60 fps where the FFI's Metal made 100.
+                producer_sync_kinds: SyncKinds::of(&[SyncKind::QueueOrder]),
+            })
+            .map_err(|error| error.to_string())?;
+        self.ring = Some(new_ring(textures));
+        self.stalled = false;
+        Ok(())
+    }
+
+    /// Brings the render target to the current size.
+    fn resize_target(&mut self) -> Result<(), String> {
+        let Some(live) = &mut self.map else {
+            return Ok(());
+        };
+        let size = MapSize::new(self.size.0, self.size.1);
+        #[cfg(shared_frames)]
+        if let (Some(ring), Some(gpu)) = (&mut self.ring, &self.gpu) {
+            // A ring's textures have a fixed size, and the map takes new ones
+            // only once none of the old is acquired. The UI's are given up:
+            // the map never draws into a replaced texture again, and the
+            // window keeps its own reference to the one on screen.
+            for frame in ring.held.iter_mut().filter_map(Option::take) {
+                if let Err(error) = live.map.discard_frame(frame) {
+                    eprintln!("giving up a frame failed: {}", error.error);
                 }
             }
+            let (textures, borrowed) = ring_textures(gpu, self.size);
+            live.map
+                .set_ring(LogicalExtent::new(size, 1.0), borrowed)
+                .map_err(|error| error.to_string())?;
+            *ring = new_ring(textures);
+            self.stalled = false;
+            return Ok(());
         }
-        // Queued once the frame is acquired, so it draws into another slot.
-        arm_demand(&attached.session, &mut self.armed, &mut self.next_token);
-        newest
+        live.map
+            .resize(LogicalExtent::new(size, 1.0))
+            .map_err(|error| error.to_string())
     }
 
     /// Starts a fly-to that is waiting, or otherwise puts the camera where the
     /// UI has it. The map drives its own camera while a flight is in the air.
     fn sync_camera(&mut self) {
-        let Some(attached) = &self.map else { return };
-        if let Some((camera, duration_ms, id)) = self.pending_fly.take() {
-            let inbox = Arc::clone(&self.inbox);
+        let Some(live) = &mut self.map else { return };
+        if let Some((camera, duration_ms, _)) = self.pending_fly.take() {
             let update = CameraUpdate {
                 mode: CameraUpdateMode::Fly,
                 camera: camera_options(camera),
                 animation: AnimationOptions {
-                    duration_ms,
-                    transition_id: Some(id),
-                    // Runs on the runtime's worker however the flight ends:
-                    // landed, cancelled, or the map closing under it.
-                    end_handler: CameraTransitionHandler::new(move |_| {
-                        inbox.raise(|state| state.landed.push(id));
-                    }),
+                    duration: duration_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
                     ..Default::default()
                 },
                 ..Default::default()
             };
-            if let Err(error) = attached.map.discarding().update_camera(&update) {
-                eprintln!("starting the fly-to failed: {error}");
-                self.flight_id = None;
-            }
+            live.flight = Some(live.map.update_camera(&update));
         } else if self.flight_id.is_none() {
             let update = CameraUpdate {
                 mode: CameraUpdateMode::Jump,
                 camera: camera_options(self.camera),
                 ..Default::default()
             };
-            if let Err(error) = attached.map.discarding().update_camera(&update) {
-                eprintln!("moving the camera failed: {error}");
-            }
+            live.map.update_camera(&update);
         }
     }
 
-    /// Brings up the runtime, map and render session, and loads the style.
+    /// Brings up the context and the map, loads the style and attaches the
+    /// render target.
     fn ensure_map(&mut self) -> Option<()> {
-        #[cfg(shared_frames)]
-        if self.unattached.is_some() {
-            self.attach_unattached();
-            if self.map.is_none() && self.unattached.is_some() {
-                return None;
-            }
-        }
-        if self.runtime.is_none() {
-            let cache = self.cache.to_string_lossy().into_owned();
-            let options = RuntimeOptions {
-                // Empty is the platform's default: the APK's assets on Android.
-                asset_path: asset_root().unwrap_or_default(),
-                cache_path: &cache,
+        if self.context.is_none() {
+            let options = ContextOptions {
+                // `None` is the platform's default: the APK's assets on Android.
+                asset_path: asset_root().map(PathBuf::from),
+                cache_path: Some(cache_path()),
+                ..Default::default()
             };
-            match RuntimeHandle::create(&options) {
-                Ok(runtime) => {
-                    // Before the map exists, so its first events are not missed.
-                    let inbox = Arc::clone(&self.inbox);
-                    if let Err(error) =
-                        runtime
-                            .discarding()
-                            .set_event_handler(RuntimeEventHandler::new(move |events| {
-                                inbox.raise(|state| state.events.extend(events));
-                            }))
-                    {
-                        eprintln!("listening for map events failed: {error}");
-                    }
+            match mln_rs::context(&options) {
+                Ok(context) => {
                     // Before any request goes out, which the style load starts.
-                    #[cfg(not(target_os = "android"))]
-                    if let Err(error) = crate::map::bundled::install(&runtime) {
-                        eprintln!("serving the bundled glyphs and sprite failed: {error}");
-                    }
-                    #[cfg(target_os = "android")]
-                    if let Err(error) = crate::map::fetch::install(&runtime) {
-                        eprintln!("serving the map's own requests failed: {error}");
-                    }
-                    self.runtime = Some(runtime);
+                    super::bundled::install(&context);
+                    self.context = Some(context);
                 }
                 Err(error) => {
-                    eprintln!("creating the map runtime failed: {error}");
+                    eprintln!("creating the map context failed: {error}");
                     return None;
                 }
             }
@@ -1717,198 +1638,94 @@ impl Engine {
             return Some(());
         }
 
-        let runtime = self.runtime.as_ref()?;
+        let context = self.context.as_ref()?;
         let (width, height) = self.size;
-        let mut options = MapOptions::new(LogicalExtent::new(width, height, 1.0));
-        options.map_mode = MapMode::Continuous;
-        // A map queues no event of an unselected type, and this is the only one
-        // the engine reads: frames, and the end of a flight, arrive on their
-        // own.
-        options.event_mask = Some(RuntimeEventFlag::MAP_STYLE_LOADED);
-        let map = match runtime
-            .create_map(&options)
-            .map_err(|error| error.to_string())
-            .and_then(|(map, ready)| drive(&self.inbox, None, ready).map(|()| map))
-        {
+        let options = MapOptions {
+            size: MapSize::new(width, height),
+            pixel_ratio: 1.0,
+            ..Default::default()
+        };
+        let mut map = match context.create_map(options) {
             Ok(map) => map,
             Err(error) => {
                 eprintln!("creating the map failed: {error}");
                 return None;
             }
         };
+        let inbox = Arc::clone(&self.inbox);
+        map.set_waker(Some(Arc::new(move || inbox.wake())));
 
-        // Raise the pitch bound before any camera goes in: MapLibre Native
-        // clamps at 60 by default and would silently hold anything steeper.
+        // Raise the pitch bound before any camera goes in: the map clamps at
+        // 60 by default and would silently hold anything steeper.
         let bounds = BoundOptions {
             max_pitch: Some(MAX_PITCH),
             ..Default::default()
         };
-        if let Err(error) = map.discarding().set_bounds(&bounds) {
+        if let Err(error) = map.set_bounds(&bounds) {
             eprintln!("raising the pitch bound failed: {error}");
         }
-        let options = MapTileOptions {
-            lod_mode: Some(tile_lod_mode()),
+        map.set_tile_options(&TileOptions {
             prefetch_zoom_delta: prefetch_zoom_delta(),
+            lod_zoom_tolerance: Some(lod_zoom_tolerance()),
             ..Default::default()
-        };
-        if let Err(error) = map.discarding().set_tile_options(&options) {
-            eprintln!("setting the tile options failed: {error}");
-        }
-        if let Err(error) = set_style(&map, self.style_url.as_deref()) {
-            eprintln!("style load failed: {error}");
-        }
+        });
+        set_style(&mut map, self.style_url.as_deref());
 
-        let (session, ring) = match self.attach_target(&map) {
-            Ok(target) => target,
-            Err(error) => {
-                eprintln!("attaching the render target failed: {error}");
-                return None;
-            }
+        let offscreen = MapTarget::Offscreen {
+            size: MapSize::new(width, height),
+            device: None,
         };
-        self.map = Some(Attached {
+        if let Err(error) = map.set_target(offscreen) {
+            eprintln!("attaching the render target failed: {error}");
+            return None;
+        }
+        self.map = Some(Live {
             map,
-            session,
             layers: false,
             style_loaded: false,
-            ring,
+            style_light: serde_json::Map::new(),
+            flight: None,
         });
-        self.armed = None;
-        self.ready = None;
-        self.arm();
+        #[cfg(shared_frames)]
+        if self.gpu.is_some()
+            && let Err(error) = self.attach_ring()
+        {
+            eprintln!("rendering on the window's device failed: {error}; reading frames back");
+            self.gpu = None;
+        }
         Some(())
-    }
-
-    /// Attaches the session the map renders through: a shared ring when
-    /// frames are shared, otherwise a texture this thread reads back.
-    fn attach_target(&self, map: &MapHandle) -> Result<(RenderSessionHandle, SharedRing), String> {
-        #[cfg(shared_frames)]
-        if self.share {
-            return attach_shared(map, self.size, &self.inbox)
-                .map(|(session, ring)| (session, Some(ring)));
-        }
-        #[cfg(shared_frames)]
-        return attach_render_target(map, self.size, &self.inbox).map(|session| (session, None));
-        #[cfg(not(shared_frames))]
-        attach_render_target(map, self.size, &self.inbox).map(|session| (session, ()))
-    }
-
-    /// Replaces a shared ring's session with one at the current size, keeping
-    /// the map. A ring's images have a fixed size, and both swapping them in
-    /// place and detaching are refused while a frame is acquired, which the
-    /// one on screen always is. Disposing is not: the old session retires once
-    /// the UI hands its last frame back, and its ring is kept until then.
-    #[cfg(shared_frames)]
-    fn reattach(&mut self) -> Result<(), String> {
-        let Some(attached) = self.map.take() else {
-            return Ok(());
-        };
-        let Attached {
-            map,
-            session,
-            layers,
-            style_loaded,
-            ring,
-        } = attached;
-        if let Err((_, error)) = session.dispose() {
-            eprintln!("disposing of the old render target failed: {error}");
-        }
-        if let Some(ring) = ring {
-            ring.dispose();
-            self.retired.push((ring, Instant::now()));
-        }
-        self.armed = None;
-        self.ready = None;
-        self.unattached = Some(Unattached {
-            map,
-            layers,
-            style_loaded,
-            since: Instant::now(),
-        });
-        self.attach_unattached();
-        Ok(())
-    }
-
-    /// Attaches a new session to a map whose old one was disposed of, once the
-    /// old one has retired. Until then the map refuses it, and this is tried
-    /// again on the next pass; past [`NATIVE_TIMEOUT`] the map is rebuilt.
-    #[cfg(shared_frames)]
-    fn attach_unattached(&mut self) {
-        let Some(unattached) = self.unattached.take() else {
-            return;
-        };
-        match self.attach_target(&unattached.map) {
-            Ok((session, ring)) => {
-                self.map = Some(Attached {
-                    map: unattached.map,
-                    session,
-                    layers: unattached.layers,
-                    style_loaded: unattached.style_loaded,
-                    ring,
-                });
-                self.arm();
-                self.mark_dirty();
-            }
-            Err(_) if unattached.since.elapsed() < NATIVE_TIMEOUT => {
-                self.unattached = Some(unattached);
-            }
-            Err(error) => {
-                eprintln!("attaching a new render target failed: {error}; rebuilding the map");
-                self.applied = [None; SLICES];
-                self.applied_light = None;
-            }
-        }
-    }
-
-    /// Lets go of rings whose session has been disposed of, once no frame of
-    /// them is left on screen and the session has had time to retire.
-    #[cfg(shared_frames)]
-    fn prune_retired(&mut self) {
-        self.retired.retain(|(ring, since)| {
-            Arc::strong_count(ring) > 1 || since.elapsed() < NATIVE_TIMEOUT
-        });
     }
 
     /// Brings the band layers up to date.
     ///
     /// The layers are created once and then their paint properties are set in
-    /// place. That is the whole reason this app moved to the FFI bindings: the
-    /// old ones had no property setter, so a band update meant removing and
-    /// re-adding the layer, and every change to the layer set makes MapLibre
-    /// Native re-run tile layout for the building source. Sixteen of those a
-    /// frame starved tile loading outright — flying while a track played left
-    /// the map blank until the music stopped — and cost a third of the frame
-    /// rate besides. None of that applies to a property set.
+    /// place: every change to the layer set makes the map lay the building
+    /// source's tiles out again, which sixteen times a frame starved tile
+    /// loading outright. None of that applies to a property set.
     fn sync_bands(&mut self) {
-        let Some(attached) = &self.map else { return };
+        let Some(live) = &mut self.map else { return };
         // A layer naming a source the style has not loaded yet is rejected, and
         // `set_style` only starts the load.
-        if !attached.style_loaded {
+        if !live.style_loaded {
             return;
         }
-        if !attached.layers {
+        if !live.layers {
             for slice in 0..SLICES {
                 let json = building_layer_json(slice, 1, &building_layer_id(slice));
-                // An empty `before` appends the layer.
-                if let Err(error) = attached
-                    .map
-                    .discarding()
-                    .add_style_layer_json(&json.to_string(), "")
-                {
+                if let Err(error) = live.map.add_style_layer_json(&json.to_string(), None) {
                     eprintln!("adding building layer {slice} failed: {error}");
                     return;
                 }
             }
-            if let Some(attached) = &mut self.map {
-                attached.layers = true;
-            }
+            live.layers = true;
             self.applied = [None; SLICES];
             self.applied_layout = None;
         }
 
         self.sync_slices();
 
-        let Some(attached) = &self.map else { return };
         let layout = self.layout();
+        let Some(live) = &mut self.map else { return };
         for slice in (0..SLICES).filter(|&slice| layout.shows(slice)) {
             let target = self.bands[slice];
             if self.applied[slice].is_some_and(|applied| applied.close_to(target)) {
@@ -1916,11 +1733,10 @@ impl Engine {
             }
             let id = building_layer_id(slice);
             let height = serde_json::json!(target.height).to_string();
-            match attached.map.discarding().set_style_layer_property(
-                &id,
-                "fill-extrusion-height",
-                &height,
-            ) {
+            match live
+                .map
+                .set_style_layer_property(&id, "fill-extrusion-height", &height)
+            {
                 Ok(()) => self.applied[slice] = Some(target),
                 Err(error) => eprintln!("updating building layer {slice} failed: {error}"),
             }
@@ -1941,18 +1757,16 @@ impl Engine {
         if self.applied_layout == Some(layout) {
             return;
         }
-        let Some(attached) = &self.map else { return };
+        let Some(live) = &mut self.map else { return };
 
         for slice in 0..SLICES {
             let id = building_layer_id(slice);
             let shown = layout.shows(slice);
             // Style-spec JSON, so the strings keep their quotes.
             let visibility = if shown { r#""visible""# } else { r#""none""# };
-            if let Err(error) =
-                attached
-                    .map
-                    .discarding()
-                    .set_style_layer_property(&id, "visibility", visibility)
+            if let Err(error) = live
+                .map
+                .set_style_layer_property(&id, "visibility", visibility)
             {
                 eprintln!("showing building layer {slice} failed: {error}");
                 return;
@@ -1961,11 +1775,10 @@ impl Engine {
                 continue;
             }
             let filter = layout.filter(slice);
-            if let Err(error) = attached.map.discarding().set_style_layer_property(
-                &id,
-                "filter",
-                &filter.to_string(),
-            ) {
+            if let Err(error) =
+                live.map
+                    .set_style_layer_property(&id, "filter", &filter.to_string())
+            {
                 eprintln!("refiltering building layer {slice} failed: {error}");
                 return;
             }
@@ -1997,7 +1810,7 @@ impl Engine {
         {
             return;
         }
-        let Some(attached) = &self.map else { return };
+        let Some(live) = &mut self.map else { return };
 
         for slice in (0..SLICES).filter(|&slice| layout.shows(slice)) {
             let color = match &self.palette {
@@ -2005,7 +1818,7 @@ impl Engine {
                 None => BUILDING_COLOR.to_owned(),
             };
             let color = serde_json::json!(color).to_string();
-            if let Err(error) = attached.map.discarding().set_style_layer_property(
+            if let Err(error) = live.map.set_style_layer_property(
                 &building_layer_id(slice),
                 "fill-extrusion-color",
                 &color,
@@ -2019,12 +1832,12 @@ impl Engine {
 
     /// Sets the style's light when it has moved on.
     ///
-    /// This is the web demo's `map.setLight({ color, intensity })`, which the
-    /// old bindings could not express — the building hue stood in for it. Two
-    /// property sets, so it costs no more than a band update.
+    /// This is the web demo's `map.setLight({ color, intensity })`: the light
+    /// is a root property of the style, set whole, so the music's colour and
+    /// intensity are laid over whatever else the style's own light says.
     fn sync_light(&mut self) {
-        let Some(attached) = &self.map else { return };
-        if !attached.style_loaded {
+        let Some(live) = &mut self.map else { return };
+        if !live.style_loaded {
             return;
         }
         if self
@@ -2034,25 +1847,18 @@ impl Engine {
             return;
         }
 
-        let color = serde_json::json!(hsl_to_hex(
-            self.light.hue,
-            self.light.saturation,
-            self.light.lightness
-        ))
-        .to_string();
-        let intensity = serde_json::json!(self.light.intensity).to_string();
-        let map = attached.map.discarding();
-        let set = map
-            .set_style_light_property("color", &color)
-            .and_then(|()| map.set_style_light_property("intensity", &intensity));
-        match set {
-            Ok(()) => self.applied_light = Some(self.light),
-            Err(error) => {
-                eprintln!("setting the style light failed: {error}");
-                // Stop retrying every frame on a style with no light.
-                self.applied_light = Some(self.light);
-            }
+        let mut light = live.style_light.clone();
+        light.insert(
+            "color".to_owned(),
+            hsl_to_hex(self.light.hue, self.light.saturation, self.light.lightness).into(),
+        );
+        light.insert("intensity".to_owned(), self.light.intensity.into());
+        let json = serde_json::Value::Object(light).to_string();
+        if let Err(error) = live.map.set_style_root_property("light", &json) {
+            eprintln!("setting the style light failed: {error}");
         }
+        // Set even on a failure, to stop retrying every frame.
+        self.applied_light = Some(self.light);
     }
 
     /// Collects what the style's sources say has to be credited.
@@ -2066,29 +1872,19 @@ impl Engine {
         if self.attribution.is_some() || self.attribution_attempts >= ATTRIBUTION_ATTEMPTS {
             return;
         }
-        let Some(attached) = self.map.as_ref() else {
-            return;
-        };
-        if !attached.style_loaded {
+        let Some(live) = &self.map else { return };
+        if !live.style_loaded {
             return;
         }
         self.attribution_attempts += 1;
 
-        let sources = match attached
-            .map
-            .list_style_sources()
-            .map_err(|error| error.to_string())
-            .and_then(|query| drive(&self.inbox, None, query))
-        {
-            Ok(sources) => sources,
-            Err(error) => {
-                eprintln!("listing the style's sources failed: {error}");
-                return;
-            }
-        };
+        let style = live.map.style();
         let mut credits: Vec<String> = Vec::new();
-        for source in sources {
-            let text = attribution_text(&source.attribution);
+        for source in style.sources().iter() {
+            let Some(html) = live.map.registry().source_attribution(source) else {
+                continue;
+            };
+            let text = attribution_text(&html);
             if !text.is_empty() && !credits.contains(&text) {
                 credits.push(text);
             }
@@ -2100,141 +1896,34 @@ impl Engine {
         // Nothing else may be pending, and a frame is what carries it.
         self.mark_dirty();
     }
-
-    /// Closes the session, map and runtime in order, so the tile cache is
-    /// flushed rather than cut off.
-    fn close(&mut self) {
-        let report = |what: &str, result: Result<(), String>| {
-            if let Err(error) = result {
-                eprintln!("{what} failed: {error}");
-            }
-        };
-        if let Some(Attached {
-            map, session, ring, ..
-        }) = self.map.take()
-        {
-            // A shared ring may still have a frame out, which detaching
-            // refuses; disposing waits for it instead, and closing the map
-            // below waits for that. The ring outlives both.
-            #[cfg(shared_frames)]
-            let session = match ring {
-                Some(_) => {
-                    if let Err((_, error)) = session.dispose() {
-                        eprintln!("disposing of the render target failed: {error}");
-                    }
-                    None
-                }
-                None => Some(session),
-            };
-            #[cfg(not(shared_frames))]
-            let (session, _) = (Some(session), ring);
-            if let Some(session) = session {
-                // Detaching is driver work like any other, so it is serviced here;
-                // a released session takes no more service calls.
-                report(
-                    "detaching the render target",
-                    session
-                        .detach()
-                        .map_err(|error| error.to_string())
-                        .and_then(|detached| drive(&self.inbox, Some(&session), detached)),
-                );
-                report(
-                    "releasing the render target",
-                    session
-                        .release()
-                        .map_err(|(_, error)| error.to_string())
-                        .and_then(|released| drive(&self.inbox, None, released)),
-                );
-            }
-            report(
-                "closing the map",
-                map.release()
-                    .map_err(|(_, error)| error.to_string())
-                    .and_then(|released| drive(&self.inbox, None, released)),
-            );
-        }
-        #[cfg(shared_frames)]
-        if let Some(Unattached { map, .. }) = self.unattached.take() {
-            report(
-                "closing the map",
-                map.release()
-                    .map_err(|(_, error)| error.to_string())
-                    .and_then(|released| drive(&self.inbox, None, released)),
-            );
-        }
-        if let Some(runtime) = self.runtime.take() {
-            report(
-                "closing the map runtime",
-                runtime
-                    .release()
-                    .map_err(|(_, error)| error.to_string())
-                    .and_then(|released| drive(&self.inbox, None, released)),
-            );
-        }
-        self.armed = None;
-        self.ready = None;
-    }
 }
 
-/// Closing waits for the tile cache to be written out, which a thread that is
-/// simply cut off would not do.
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// Render thread body: coalesce whatever commands are pending, turn the
-/// runtime, then render at most one frame per pass.
+/// Render thread body: take whatever has arrived, let the map catch up, then
+/// render at most one frame per pass.
 fn render_thread(
     size: (u32, u32),
     share: bool,
-    commands: Receiver<Command>,
+    inbox: Arc<Inbox>,
     frames: SyncSender<Frame>,
     rendered: &AtomicU64,
     on_frame: &dyn Fn(),
 ) {
-    let mut engine = Engine::new(size);
-    #[cfg(all(shared_frames, feature = "vulkan"))]
-    {
-        engine.share = share && vulkan_context().exports_memory;
-    }
-    #[cfg(all(shared_frames, feature = "metal"))]
-    {
-        engine.share = share;
-    }
-    #[cfg(not(shared_frames))]
-    let _ = share;
+    let mut engine = Engine::with_inbox(size, Arc::clone(&inbox));
+    engine.share = share;
     loop {
         // Only park when there is nothing to draw.
         if !engine.wants_frame() {
-            match commands.recv_timeout(IDLE_TICK) {
-                Ok(command) => engine.apply(command),
-                Err(RecvTimeoutError::Timeout) => {}
-                // The UI dropped its handle: the app is shutting down.
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
+            inbox.wait(engine.next_deadline());
         }
-        let mut disconnected = false;
-        loop {
-            match commands.try_recv() {
-                Ok(command) => engine.apply(command),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if disconnected {
+        let (commands, closed) = inbox.take();
+        if closed {
             break;
         }
+        for command in commands {
+            engine.apply(command);
+        }
 
-        // The runtime has to turn whether or not a frame is wanted: that is how
-        // tile loads finish and how the map says it wants another one.
-        engine.pump(Some(PUMP_BUDGET));
-        #[cfg(shared_frames)]
-        engine.prune_retired();
+        engine.pump(None);
         if !engine.wants_frame() {
             continue;
         }
@@ -2253,587 +1942,63 @@ fn render_thread(
             }
         }
     }
-    // `Drop` closes it; naming it here as well would only be a second way in.
+    // The map goes before the context, which flushes the tile cache once its
+    // last map has gone.
+    engine.map = None;
+    engine.context = None;
 }
 
-/// Attaches a render target the map draws into and this thread reads back,
-/// and waits for it to be ready.
-///
-/// The backend is chosen at compile time to match the `maplibre-native-ffi`
-/// feature in `Cargo.toml`; the FFI hands the graphics plumbing to the caller,
-/// so the device comes from here.
-fn attach_render_target(
-    map: &MapHandle,
-    size: (u32, u32),
-    inbox: &Arc<Inbox>,
-) -> Result<RenderSessionHandle, String> {
-    let options = RenderSessionAttachOptions {
-        frame_wake: inbox_wake(inbox),
-        driver_work_wake: inbox_wake(inbox),
-        ..RenderSessionAttachOptions::new(DRIVER)
-    };
-    let extent = LogicalExtent::new(size.0, size.1, 1.0);
-    let (session, attached) =
-        attach_owned_texture(map, extent, &options).map_err(|error| error.to_string())?;
-    drive(inbox, Some(&session), attached)?;
-    Ok(session)
-}
+/// The pixel format of the ring's textures, which `slint::Image` takes.
+#[cfg(shared_frames)]
+const RING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// Attaches a Metal owned-texture render target.
-#[cfg(feature = "metal")]
-fn attach_owned_texture(
-    map: &MapHandle,
-    extent: LogicalExtent,
-    options: &RenderSessionAttachOptions,
-) -> maplibre_native_ffi::Result<(RenderSessionHandle, NativeFuture<()>)> {
-    use maplibre_native_ffi::{MetalContextDescriptor, MetalOwnedTextureDescriptor};
-
-    let descriptor = MetalOwnedTextureDescriptor {
-        extent,
-        context: MetalContextDescriptor {
-            device: metal_device(),
+/// A ring's worth of textures of `size` on the window's device, and the same
+/// textures as the map borrows them.
+#[cfg(shared_frames)]
+fn ring_textures(gpu: &super::shared::Gpu, size: (u32, u32)) -> (Vec<wgpu::Texture>, BorrowedRing) {
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some("map frame"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
         },
-        // MTLPixelFormatBGRA8Unorm. The readback converts to RGBA either way.
-        pixel_format: 80,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RING_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
     };
-    // SAFETY: the device is leaked in `metal_device`, so it outlives the session.
-    unsafe { map.attach_metal_owned_texture(&descriptor, options) }
-}
-
-/// Attaches a Vulkan owned-texture render target.
-///
-/// Headless: nothing here presents to a surface, so no swapchain and no
-/// surface extensions. MapLibre Native draws into a texture the session owns
-/// and this thread reads it back.
-#[cfg(feature = "vulkan")]
-fn attach_owned_texture(
-    map: &MapHandle,
-    extent: LogicalExtent,
-    options: &RenderSessionAttachOptions,
-) -> maplibre_native_ffi::Result<(RenderSessionHandle, NativeFuture<()>)> {
-    use maplibre_native_ffi::VulkanOwnedTextureDescriptor;
-
-    let context = vulkan_context_descriptor(vulkan_context());
-    // SAFETY: every address names an object leaked in `create_vulkan_context`,
-    // so all of them outlive this session.
-    unsafe {
-        map.attach_vulkan_owned_texture(
-            &VulkanOwnedTextureDescriptor::new(extent, context),
-            options,
-        )
-    }
-}
-
-/// The context MapLibre Native borrows: the process-wide device.
-#[cfg(feature = "vulkan")]
-fn vulkan_context_descriptor(
-    vulkan: &VulkanContext,
-) -> maplibre_native_ffi::VulkanContextDescriptor {
-    let pointer = |address: usize| address as *mut std::ffi::c_void;
-    maplibre_native_ffi::VulkanContextDescriptor {
-        instance: pointer(vulkan.instance),
-        physical_device: pointer(vulkan.physical_device),
-        device: pointer(vulkan.device),
-        graphics_queue: pointer(vulkan.graphics_queue),
-        graphics_queue_family_index: vulkan.graphics_queue_family_index,
-        // Let MapLibre Native resolve its entry points through the same loader
-        // rather than assuming a system one.
-        get_instance_proc_addr: pointer(vulkan.get_instance_proc_addr),
-        get_device_proc_addr: pointer(vulkan.get_device_proc_addr),
-    }
-}
-
-/// Attaches a ring of images the window's device imports, so frames reach
-/// the screen without a readback; see `shared`.
-#[cfg(all(shared_frames, feature = "vulkan"))]
-fn attach_shared(
-    map: &MapHandle,
-    size: (u32, u32),
-    inbox: &Arc<Inbox>,
-) -> Result<(RenderSessionHandle, Arc<super::shared::Ring>), String> {
-    use super::shared::{FORMAT, Producer, Ring};
-    use ash::vk::{self, Handle};
-    use maplibre_native_ffi::{VulkanBorrowedTexture, VulkanBorrowedTextureDescriptor};
-
-    let vulkan = vulkan_context();
-    let ring = Ring::new(
-        &Producer {
-            instance: &vulkan.ash_instance,
-            physical_device: vk::PhysicalDevice::from_raw(vulkan.physical_device as u64),
-            device: &vulkan.ash_device,
-        },
-        size.0,
-        size.1,
-    )?;
-    let textures = ring
-        .textures()
-        .into_iter()
-        .map(|(image, view)| VulkanBorrowedTexture::new(image, view))
+    let textures: Vec<_> = (0..super::shared::RING_DEPTH)
+        .map(|_| gpu.device.create_texture(&descriptor))
         .collect();
-    // Left ready to sample. The initial layout stays undefined: every frame
-    // is drawn from scratch, so what a slot held before does not matter, and
-    // a frame can be released without changing its layout back.
-    let descriptor = VulkanBorrowedTextureDescriptor::new(
-        LogicalExtent::new(size.0, size.1, 1.0),
-        ring.width(),
-        ring.height(),
-        vulkan_context_descriptor(vulkan),
-        textures,
-        FORMAT.as_raw() as u32,
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32,
-    );
-    let options = RenderSessionAttachOptions {
-        frame_wake: inbox_wake(inbox),
-        driver_work_wake: inbox_wake(inbox),
-        ..RenderSessionAttachOptions::new(DRIVER)
-    };
-    // SAFETY: the context's objects are leaked for the process, and the ring's
-    // images live as long as the `Arc` the session's owner keeps.
-    let (session, attached) = unsafe { map.attach_vulkan_borrowed_texture(&descriptor, &options) }
-        .map_err(|error| error.to_string())?;
-    drive(inbox, Some(&session), attached)?;
-    Ok((session, ring))
-}
-
-/// Attaches a ring of textures on the window's own Metal device, so frames
-/// reach the screen without a readback; see `shared`.
-#[cfg(all(shared_frames, feature = "metal"))]
-fn attach_shared(
-    map: &MapHandle,
-    size: (u32, u32),
-    inbox: &Arc<Inbox>,
-) -> Result<(RenderSessionHandle, Arc<super::shared::Ring>), String> {
-    use super::shared::{Producer, Ring};
-    use maplibre_native_ffi::{MetalBorrowedTexture, MetalBorrowedTextureDescriptor};
-
-    let ring = Ring::new(
-        &Producer {
-            device: metal_device(),
-        },
-        size.0,
-        size.1,
-    )?;
-    let textures = ring
-        .textures()
-        .into_iter()
-        .map(MetalBorrowedTexture::new)
-        .collect();
-    let descriptor = MetalBorrowedTextureDescriptor::new(
-        LogicalExtent::new(size.0, size.1, 1.0),
-        ring.width(),
-        ring.height(),
-        textures,
-    );
-    let options = RenderSessionAttachOptions {
-        frame_wake: inbox_wake(inbox),
-        driver_work_wake: inbox_wake(inbox),
-        ..RenderSessionAttachOptions::new(DRIVER)
-    };
-    // SAFETY: the textures are on the device the map renders with, and live as
-    // long as the `Arc` the session's owner keeps.
-    let (session, attached) = unsafe { map.attach_metal_borrowed_texture(&descriptor, &options) }
-        .map_err(|error| error.to_string())?;
-    drive(inbox, Some(&session), attached)?;
-    Ok((session, ring))
-}
-
-/// Attaches an OpenGL owned-texture render target, drawn through EGL.
-///
-/// Shared ownership: this thread owns an EGL context and keeps it current, and
-/// the session creates its own in the same share group, with its driver work
-/// serviced from here. That is the configuration `maplibre-native-ffi`
-/// exercises for owned textures on Linux. `get_proc_address` is left null, as
-/// it is there — the session resolves its entry points through the display it
-/// is handed.
-#[cfg(feature = "opengl")]
-fn attach_owned_texture(
-    map: &MapHandle,
-    extent: LogicalExtent,
-    options: &RenderSessionAttachOptions,
-) -> maplibre_native_ffi::Result<(RenderSessionHandle, NativeFuture<()>)> {
-    let egl = egl_context();
-    let pointer = |address: usize| address as *mut std::ffi::c_void;
-    let context = OpenGlContextDescriptor {
-        ownership: OpenGlContextOwnership::Shared,
-        data: OpenGlContextDescriptorData::Egl(EglContextDescriptor {
-            share_context: pointer(egl.context),
-            ..EglContextDescriptor::new(pointer(egl.display), pointer(egl.config))
-        }),
-    };
-    // SAFETY: every address names an object leaked in `create_egl_context`, so
-    // all of them outlive this session, and the context is current here.
-    unsafe {
-        map.attach_open_gl_owned_texture(
-            &OpenGlOwnedTextureDescriptor::new(extent, context),
-            options,
-        )
-    }
-}
-
-/// The EGL handles a render target borrows, as plain addresses for the same
-/// reason [`VulkanContext`] holds them that way.
-#[cfg(feature = "opengl")]
-#[derive(Clone, Copy)]
-struct EglContext {
-    display: usize,
-    config: usize,
-    context: usize,
-}
-
-/// This thread's EGL context, created on first use and kept current.
-///
-/// Per thread, not per process as the Vulkan device is: an EGL context is
-/// current on one thread at a time, and the session inherits the one current
-/// where it renders. The render thread is the only one that reaches this in the
-/// app; the renderer tests each get their own.
-#[cfg(feature = "opengl")]
-fn egl_context() -> EglContext {
-    thread_local! {
-        static CONTEXT: std::cell::OnceCell<EglContext> = const { std::cell::OnceCell::new() };
-    }
-    CONTEXT
-        .with(|cell| *cell.get_or_init(|| create_egl_context().expect("creating an EGL context")))
-}
-
-#[cfg(feature = "opengl")]
-fn create_egl_context() -> Result<EglContext, Box<dyn std::error::Error>> {
-    use glutin_egl_sys::egl;
-    use glutin_egl_sys::egl::types::EGLint;
-    use libloading::Library;
-    use std::ffi::{CString, c_void};
-
-    // Bindings only: the library itself has to be opened, and the two are kept
-    // alive by leaking them at the end.
-    let lib = unsafe { Library::new("libEGL.so.1") }
-        .or_else(|_| unsafe { Library::new("libEGL.so") })
-        .map_err(|error| format!("failed to load libEGL: {error}"))?;
-    type EglGetProcAddress = unsafe extern "system" fn(*const c_void) -> *const c_void;
-    let get_proc_address: libloading::Symbol<'_, EglGetProcAddress> =
-        unsafe { lib.get(b"eglGetProcAddress\0")? };
-    // SAFETY: every symbol is resolved from the library just opened, or from
-    // its own `eglGetProcAddress`.
-    let egl = unsafe {
-        egl::Egl::load_with(|symbol| {
-            let name = CString::new(symbol).expect("EGL symbol names do not contain NULs");
-            if let Ok(loaded) = lib.get::<*const c_void>(name.as_bytes_with_nul()) {
-                *loaded
-            } else {
-                get_proc_address(name.as_ptr().cast())
-            }
-        })
-    };
-
-    // Nothing here presents to a window: the map draws into a pbuffer and the
-    // pixels are read back, so no display server connection is wanted.
-    //
-    // How to ask for a display without one differs. On Linux it is Mesa's
-    // surfaceless platform. Android has no such platform and no Mesa — asking
-    // for it there gets a handle its libEGL does not recognise ("cannot find
-    // display ... in displayMap") and `eglInitialize` then fails with
-    // `EGL_BAD_DISPLAY`. Its default display is already headless enough, since
-    // nothing binds a window surface to it.
-    let display = display(&egl)?;
-
-    fn display(egl: &egl::Egl) -> Result<egl::types::EGLDisplay, Box<dyn std::error::Error>> {
-        #[cfg(target_os = "android")]
-        // SAFETY: EGL is loaded.
-        let display = unsafe { egl.GetDisplay(egl::DEFAULT_DISPLAY as *mut c_void) };
-
-        #[cfg(not(target_os = "android"))]
-        let display = {
-            const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
-            if !egl.GetPlatformDisplayEXT.is_loaded() {
-                return Err("eglGetPlatformDisplayEXT is unavailable".into());
-            }
-            // SAFETY: the entry point is loaded, and the list is terminated.
-            unsafe {
-                egl.GetPlatformDisplayEXT(
-                    EGL_PLATFORM_SURFACELESS_MESA,
-                    egl::DEFAULT_DISPLAY as *mut c_void,
-                    [egl::NONE as EGLint].as_ptr(),
-                )
-            }
-        };
-
-        if display == egl::NO_DISPLAY {
-            // SAFETY: EGL is loaded; GetError needs no live display.
-            return Err(format!("no EGL display: 0x{:x}", unsafe { egl.GetError() }).into());
-        }
-        Ok(display)
-    }
-    // SAFETY: display was just obtained.
-    if unsafe { egl.Initialize(display, std::ptr::null_mut(), std::ptr::null_mut()) } == egl::FALSE
-    {
-        // SAFETY: EGL is loaded.
-        return Err(format!("eglInitialize failed with 0x{:x}", unsafe {
-            egl.GetError()
-        })
-        .into());
-    }
-
-    let config_attributes = [
-        egl::SURFACE_TYPE as EGLint,
-        egl::PBUFFER_BIT as EGLint,
-        egl::RENDERABLE_TYPE as EGLint,
-        egl::OPENGL_ES3_BIT as EGLint,
-        egl::RED_SIZE as EGLint,
-        8,
-        egl::GREEN_SIZE as EGLint,
-        8,
-        egl::BLUE_SIZE as EGLint,
-        8,
-        egl::ALPHA_SIZE as EGLint,
-        8,
-        egl::DEPTH_SIZE as EGLint,
-        24,
-        egl::STENCIL_SIZE as EGLint,
-        8,
-        egl::NONE as EGLint,
-    ];
-    let mut config: egl::types::EGLConfig = std::ptr::null_mut();
-    let mut config_count = 0;
-    // SAFETY: display is initialised and the attribute list is terminated.
-    if unsafe {
-        egl.ChooseConfig(
-            display,
-            config_attributes.as_ptr(),
-            &mut config,
-            1,
-            &mut config_count,
-        )
-    } == egl::FALSE
-        || config_count == 0
-    {
-        // SAFETY: EGL is loaded.
-        return Err(format!("eglChooseConfig found nothing: 0x{:x}", unsafe {
-            egl.GetError()
-        })
-        .into());
-    }
-
-    // SAFETY: EGL is initialised on this display.
-    if unsafe { egl.BindAPI(egl::OPENGL_ES_API) } == egl::FALSE {
-        // SAFETY: EGL is loaded.
-        return Err(format!("eglBindAPI failed with 0x{:x}", unsafe { egl.GetError() }).into());
-    }
-
-    let context_attributes = [
-        egl::CONTEXT_CLIENT_VERSION as EGLint,
-        3,
-        egl::NONE as EGLint,
-    ];
-    // SAFETY: display and config are live, and the attribute list is terminated.
-    let context = unsafe {
-        egl.CreateContext(
-            display,
-            config,
-            egl::NO_CONTEXT,
-            context_attributes.as_ptr(),
-        )
-    };
-    if context == egl::NO_CONTEXT {
-        // SAFETY: EGL is loaded.
-        return Err(format!("eglCreateContext failed with 0x{:x}", unsafe {
-            egl.GetError()
-        })
-        .into());
-    }
-
-    // A pbuffer only so the context has something to be current against; the
-    // map renders into the texture the session owns, never into this.
-    let surface_attributes = [
-        egl::WIDTH as EGLint,
-        1,
-        egl::HEIGHT as EGLint,
-        1,
-        egl::NONE as EGLint,
-    ];
-    // SAFETY: display and config are live, and the attribute list is terminated.
-    let surface = unsafe { egl.CreatePbufferSurface(display, config, surface_attributes.as_ptr()) };
-    if surface == egl::NO_SURFACE {
-        // SAFETY: EGL is loaded.
-        return Err(
-            format!("eglCreatePbufferSurface failed with 0x{:x}", unsafe {
-                egl.GetError()
-            })
-            .into(),
-        );
-    }
-    // Shared ownership means the session joins whatever is current here, so
-    // this has to be current before any session attaches.
-    // SAFETY: every handle was created on this display.
-    if unsafe { egl.MakeCurrent(display, surface, surface, context) } == egl::FALSE {
-        // SAFETY: EGL is loaded.
-        return Err(format!("eglMakeCurrent failed with 0x{:x}", unsafe {
-            egl.GetError()
-        })
-        .into());
-    }
-
-    let handles = EglContext {
-        display: display as usize,
-        config: config as usize,
-        context: context as usize,
-    };
-
-    // Deliberate, as on the Vulkan path: the render target borrows these for as
-    // long as the thread runs, and unloading libEGL under a live session would
-    // be a use-after-free. `egl` itself is only a table of entry points into it.
-    std::mem::forget(lib);
-    Ok(handles)
-}
-
-/// The handles a Vulkan render target borrows.
-///
-/// Held as plain addresses because raw pointers are not `Send`, and this lives
-/// in a static. The instance and device behind them are leaked, so
-/// they stay valid for the process — the render target borrows them and a map
-/// may outlive any one session.
-#[cfg(feature = "vulkan")]
-struct VulkanContext {
-    /// The same objects as the addresses below, for creating the images a
-    /// shared ring renders into.
-    #[cfg(target_os = "linux")]
-    ash_instance: ash::Instance,
-    #[cfg(target_os = "linux")]
-    ash_device: ash::Device,
-    /// Whether the device can export memory, which sharing frames needs.
-    #[cfg(target_os = "linux")]
-    exports_memory: bool,
-    instance: usize,
-    physical_device: usize,
-    device: usize,
-    graphics_queue: usize,
-    graphics_queue_family_index: u32,
-    get_instance_proc_addr: usize,
-    get_device_proc_addr: usize,
-}
-
-/// The process-wide Vulkan device the render target allocates its texture on.
-#[cfg(feature = "vulkan")]
-fn vulkan_context() -> &'static VulkanContext {
-    static CONTEXT: OnceLock<VulkanContext> = OnceLock::new();
-    CONTEXT.get_or_init(|| create_vulkan_context().expect("creating a Vulkan device"))
-}
-
-#[cfg(feature = "vulkan")]
-fn create_vulkan_context() -> Result<VulkanContext, Box<dyn std::error::Error>> {
-    use ash::vk;
-    use ash::vk::Handle;
-    use std::ffi::CString;
-
-    // SAFETY: loads the system Vulkan loader; the entry is leaked below, so
-    // every function pointer taken from it outlives every use.
-    let entry = unsafe { ash::Entry::load()? };
-
-    let name = CString::new("osm-sound-demo-slint")?;
-    let app_info = vk::ApplicationInfo::default()
-        .application_name(&name)
-        .engine_name(&name)
-        .api_version(vk::API_VERSION_1_1);
-    let instance_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-    // SAFETY: instance_info borrows app_info, which outlives this call.
-    let instance = unsafe { entry.create_instance(&instance_info, None)? };
-
-    // SAFETY: instance was created above and is live.
-    let physical_devices = unsafe { instance.enumerate_physical_devices()? };
-    let picked = physical_devices.into_iter().find_map(|physical_device| {
-        // SAFETY: physical_device came from this instance.
-        let families =
-            unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-        families
-            .iter()
-            .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .map(|index| (physical_device, index as u32))
+    let borrowed = BorrowedRing::webgpu(mln_rs::mln_webgpu::BorrowedTextures {
+        textures: textures.clone(),
+        size: mln_rs::mln_gfx::Size::new(size.0, size.1),
+        depth_textures: Vec::new(),
     });
-    let Some((physical_device, graphics_queue_family_index)) = picked else {
-        // SAFETY: instance is live and has no child objects yet.
-        unsafe { instance.destroy_instance(None) };
-        return Err("no Vulkan device with a graphics queue".into());
-    };
-
-    let priorities = [1.0_f32];
-    let queue_info = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(graphics_queue_family_index)
-        .queue_priorities(&priorities)];
-    // Exporting memory is what lets the window's device show frames without a
-    // readback; see `shared`. Version 1.1 brings the rest of it in core.
-    #[cfg(target_os = "linux")]
-    let exports_memory = {
-        // SAFETY: physical_device came from this instance.
-        let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
-            .unwrap_or_default();
-        extensions.iter().any(|extension| {
-            extension.extension_name_as_c_str() == Ok(ash::khr::external_memory_fd::NAME)
-        })
-    };
-    #[cfg(target_os = "linux")]
-    let enabled: Vec<*const std::ffi::c_char> = if exports_memory {
-        vec![ash::khr::external_memory_fd::NAME.as_ptr()]
-    } else {
-        Vec::new()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let enabled: Vec<*const std::ffi::c_char> = Vec::new();
-    let device_info = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_info)
-        .enabled_extension_names(&enabled);
-    // SAFETY: physical_device and the queue family were taken from this instance.
-    let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
-        Ok(device) => device,
-        Err(error) => {
-            // SAFETY: instance is live and has no child objects yet.
-            unsafe { instance.destroy_instance(None) };
-            return Err(error.into());
-        }
-    };
-    // SAFETY: the device was created with one queue in this family.
-    let graphics_queue = unsafe { device.get_device_queue(graphics_queue_family_index, 0) };
-
-    // Every handle and function pointer below is kept valid by leaking the
-    // entry, instance and device at the end of this function.
-    let context = VulkanContext {
-        #[cfg(target_os = "linux")]
-        ash_instance: instance.clone(),
-        #[cfg(target_os = "linux")]
-        ash_device: device.clone(),
-        #[cfg(target_os = "linux")]
-        exports_memory,
-        instance: instance.handle().as_raw() as usize,
-        physical_device: physical_device.as_raw() as usize,
-        device: device.handle().as_raw() as usize,
-        graphics_queue: graphics_queue.as_raw() as usize,
-        graphics_queue_family_index,
-        get_instance_proc_addr: entry.static_fn().get_instance_proc_addr as *const () as usize,
-        get_device_proc_addr: instance.fp_v1_0().get_device_proc_addr as *const () as usize,
-    };
-
-    // Deliberate: the render target borrows these for as long as the process
-    // runs, and destroying them under a live session would be a use-after-free.
-    // `ash::Device` and `ash::Instance` destroy nothing when dropped, so only
-    // the loader, which would unload the library, needs keeping.
-    std::mem::forget(entry);
-    Ok(context)
+    (textures, borrowed)
 }
 
-/// The process-wide Metal device the render target allocates its texture on.
-/// Leaked deliberately: it outlives every map, and the render target only
-/// borrows the pointer.
-#[cfg(feature = "metal")]
-pub(super) fn metal_device() -> *mut std::ffi::c_void {
-    use objc2::rc::Retained;
-    use objc2_metal::MTLCreateSystemDefaultDevice;
+#[cfg(shared_frames)]
+fn new_ring(textures: Vec<wgpu::Texture>) -> Ring {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    Ring {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        held: (0..textures.len()).map(|_| None).collect(),
+        textures,
+    }
+}
 
-    static DEVICE: OnceLock<usize> = OnceLock::new();
-    let address = *DEVICE.get_or_init(|| {
-        let device =
-            MTLCreateSystemDefaultDevice().expect("MTLCreateSystemDefaultDevice returned nil");
-        let address = Retained::as_ptr(&device) as usize;
-        std::mem::forget(device);
-        address
-    });
-    // The device is leaked, so the address stays valid for the process.
-    address as *mut std::ffi::c_void
+/// The style's own light, as an object to lay the music's over.
+fn style_light(map: &Map) -> serde_json::Map<String, serde_json::Value> {
+    map.style_root_property("light")
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .and_then(|value: serde_json::Value| value.as_object().cloned())
+        .unwrap_or_default()
 }
 
 /// Where a pinch has zoomed to, from the zoom it started at and the gesture's
@@ -2996,8 +2161,8 @@ impl MapCamera {
     /// The camera the map reported.
     fn reported(camera: &Camera) -> Self {
         Self {
-            lat: camera.center.latitude,
-            lon: camera.center.longitude,
+            lat: camera.center.latitude(),
+            lon: camera.center.longitude(),
             zoom: camera.zoom,
             bearing: camera.bearing,
             pitch: camera.pitch,
@@ -3068,10 +2233,10 @@ fn decode_entity(name: &str) -> String {
     }
 }
 
-/// The camera as MapLibre Native's FFI wants it.
+/// The camera as the map takes it.
 fn camera_options(camera: MapCamera) -> CameraOptions {
     CameraOptions {
-        center: Some(LatLng::new(camera.lat, camera.lon)),
+        center: LatLng::new(camera.lat, camera.lon).ok(),
         zoom: Some(camera.zoom),
         bearing: Some(camera.bearing),
         pitch: Some(camera.pitch),
@@ -3438,7 +2603,7 @@ mod tests {
         assert!(!base.close_to(Band { height: 110.0 }));
     }
 
-    /// Opt-in: MapLibre Native flies the camera itself now, so check that a
+    /// Opt-in: the map flies the camera itself, so check that a
     /// fly-to actually arrives and reports that it finished.
     #[test]
     fn a_fly_to_reaches_its_destination() {
@@ -3625,7 +2790,7 @@ mod tests {
     }
 
     /// Opt-in: confirms the rings' `distance` filters reach the buildings —
-    /// that MapLibre Native evaluates them against building polygons — and
+    /// that the map evaluates them against building polygons — and
     /// that they cut the buildings by distance: raising the outer rings changes
     /// a different part of the image from raising the inner ones.
     #[test]

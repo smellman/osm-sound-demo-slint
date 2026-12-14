@@ -128,9 +128,11 @@ export component AppWindow inherits Window {
     // gamepad, not a window to keep alongside other work. Escape leaves it, F
     // toggles and Q quits, since a full-screen window has no title bar to
     // click.
-    // Rust sets `windowed` before the window opens when asked to.
-    in-out property <bool> windowed: false;
-    full-screen: !root.windowed;
+    // Rust turns it off before the window opens when asked to. The keys below
+    // set `full-screen` itself rather than a property bound to it: Slint
+    // writes the window's actual state back into it, which would drop such a
+    // binding, and it keeps the toggle in step with what is on screen.
+    full-screen: true;
     // Used when it leaves full screen.
     preferred-width: 1024px;
     preferred-height: 720px;
@@ -203,11 +205,11 @@ export component AppWindow inherits Window {
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
-                root.windowed = true;
+                root.full-screen = false;
                 return accept;
             }
             if event.text == "f" || event.text == "F" {
-                root.windowed = !root.windowed;
+                root.full-screen = !root.full-screen;
                 return accept;
             }
             if event.text == "q" || event.text == "Q" {
