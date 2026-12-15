@@ -1,6 +1,6 @@
 [package]
 name = "osm-sound-demo-slint"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 # `cdylib` is what Android loads — an android-activity app has no `main`, the
