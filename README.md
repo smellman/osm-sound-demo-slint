@@ -141,8 +141,10 @@ missing rather than failing deep inside a build. Set `ANDROID_HOME` if the SDK i
 one below the `~/Library/Android` Android Studio shows.
 
 The map renders through wgpu, which picks the graphics API on the device. Slint does not
-draw the window with wgpu here, so each frame is read back. On a Pixel 7 the map draws and
-plays; its frame rate on mln-rs has not been recorded yet.
+draw the window with wgpu here, so each frame is read back. On a Pixel 7, playing a track,
+the status line read about 24 fps (23–28 over seven readings), where maplibre-native-ffi on
+Vulkan showed 23. Reading frames back is what holds it there: on Linux the same read-back
+path came to 45 fps against 125 shared — see [Shared frames](#shared-frames).
 
 `min_sdk_version` is 26 because cpal plays through AAudio and `libaaudio.so` first appears
 in that sysroot. The APK is signed with a development key the script generates into
