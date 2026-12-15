@@ -50,13 +50,17 @@ component TouchComboBox {
         }
 
         // The chevron, drawn rather than imported so the widget carries no assets.
-        Text {
-            x: parent.width - 20px;
-            height: 100%;
-            text: "▾";
-            color: #99a2b3;
-            font-size: 11px;
-            vertical-alignment: center;
+        // A path, not the "▾" character: Windows' UI fonts have no glyph for it,
+        // and it showed as an empty box there.
+        Path {
+            x: parent.width - 18px;
+            y: (parent.height - self.height) / 2;
+            width: 7px;
+            height: 4px;
+            viewbox-width: 7;
+            viewbox-height: 4;
+            commands: "M 0 0 L 7 0 L 3.5 4 Z";
+            fill: #99a2b3;
         }
 
         touch := TouchArea {
