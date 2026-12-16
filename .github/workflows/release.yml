@@ -1,0 +1,118 @@
+# Builds the desktop binaries and attaches them to a release once it is
+# published. A pull request that touches this file, or a run by hand, builds
+# the same archives and leaves them on the run, attached to nothing.
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - name: windows-x86_64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The C runtime goes into the .exe, so it runs without the Visual C++
+      # redistributable. Only the Windows target reads this.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libasound2-dev libudev-dev libssl-dev
+
+      # The toolchain itself comes from rust-toolchain.toml.
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --bin osm-sound-demo-slint --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      # The fonts compiled into the binary ask for their licences to travel
+      # with it.
+      - name: Package
+        run: |
+          version=dev
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then version="$GITHUB_REF_NAME"; fi
+          dir="osm-sound-demo-slint-$version-$NAME"
+          mkdir -p "$dir/font-licenses" dist
+          cp README.md "$dir/"
+          cp -R style/fonts/LICENSE.md style/fonts/licenses "$dir/font-licenses/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/osm-sound-demo-slint.exe" "$dir/"
+            7z a "dist/$dir.zip" "$dir"
+          else
+            cp "target/$TARGET/release/osm-sound-demo-slint" "$dir/"
+            tar -czf "dist/$dir.tar.gz" "$dir"
+          fi
+        env:
+          NAME: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # Apart from the build, so that only this job, which runs none of the
+  # dependencies' code, can write to the release.
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attach to the release
+        run: gh release upload "$TAG" dist/* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
