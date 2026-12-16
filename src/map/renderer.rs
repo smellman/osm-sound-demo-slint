@@ -1015,11 +1015,6 @@ struct Live {
     flight: Option<CameraCommandId>,
 }
 
-#[cfg(shared_frames)]
-type SharedSlot = Option<super::shared::SharedFrame>;
-#[cfg(not(shared_frames))]
-type SharedSlot = ();
-
 /// The ring of textures the map renders into on the window's device.
 #[cfg(shared_frames)]
 struct Ring {
@@ -1386,7 +1381,9 @@ impl Engine {
         #[cfg(shared_frames)]
         if self.ring_attached() {
             let shared = self.acquire_shared()?;
-            return Some(self.finish_frame(&result, attribution, Vec::new(), Some(shared)));
+            let mut frame = self.finish_frame(&result, attribution, Vec::new());
+            frame.shared = Some(shared);
+            return Some(frame);
         }
 
         let live = self.map.as_mut()?;
@@ -1417,12 +1414,7 @@ impl Engine {
             .extend_from_slice(&image.data[..(width * height * 4) as usize]);
         phase(PHASE_COPY, &mut clock);
 
-        Some(self.finish_frame(
-            &result,
-            attribution,
-            self.pixels.clone(),
-            SharedSlot::default(),
-        ))
+        Some(self.finish_frame(&result, attribution, self.pixels.clone()))
     }
 
     /// Wraps a drawn frame for the UI, with the camera and flight state it
@@ -1432,7 +1424,6 @@ impl Engine {
         result: &FrameResult,
         attribution: Option<String>,
         rgba: Vec<u8>,
-        shared: SharedSlot,
     ) -> Frame {
         // While the map owns the camera, hand it back with the frame so the UI
         // can follow. `flying` also tells the UI when it has landed.
@@ -1456,14 +1447,12 @@ impl Engine {
         }
 
         let (width, height) = self.size;
-        #[cfg(not(shared_frames))]
-        let () = shared;
         Frame {
             width,
             height,
             rgba,
             #[cfg(shared_frames)]
-            shared,
+            shared: None,
             attribution,
             camera,
             flying,
