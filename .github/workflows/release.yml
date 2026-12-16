@@ -1,11 +1,12 @@
-# Builds the desktop binaries and attaches them to a release once it is
-# published. A pull request that touches this file, or a run by hand, builds
-# the same archives and leaves them on the run, attached to nothing.
+# Pushing a `v*` tag builds the desktop binaries and, once all of them are
+# built, publishes a release for the tag with the archives attached. A pull
+# request that touches this file, or a run by hand, builds the same archives
+# and leaves them on the run, attached to nothing.
 name: Release binaries
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
   pull_request:
     paths: [.github/workflows/release.yml]
   workflow_dispatch:
@@ -18,7 +19,6 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -73,7 +73,7 @@ jobs:
       - name: Package
         run: |
           version=dev
-          if [[ "$GITHUB_EVENT_NAME" == release ]]; then version="$GITHUB_REF_NAME"; fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then version="$GITHUB_REF_NAME"; fi
           dir="osm-sound-demo-slint-$version-$NAME"
           mkdir -p "$dir/font-licenses" dist
           cp README.md "$dir/"
@@ -96,9 +96,9 @@ jobs:
           if-no-files-found: error
 
   # Apart from the build, so that only this job, which runs none of the
-  # dependencies' code, can write to the release.
+  # dependencies' code, can write to the repository.
   publish:
-    if: github.event_name == 'release'
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -110,9 +110,16 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Attach to the release
-        run: gh release upload "$TAG" dist/* --clobber
+      # A release that is already there, from an earlier run or made by hand,
+      # keeps its notes and only gets the archives.
+      - name: Publish the release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.ref_name }}

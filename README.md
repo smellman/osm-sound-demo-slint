@@ -38,8 +38,8 @@ newer planet. Without the archives the map reads them from the server, as before
 
 ### Prebuilt binaries
 
-Publishing a release with a `v*` tag builds the app for Linux (x86_64), macOS (Apple
-silicon) and Windows (x86_64) and attaches the archives to it; see
+Pushing a `v*` tag builds the app for Linux (x86_64), macOS (Apple silicon) and Windows
+(x86_64) and publishes a release with the archives attached; see
 `.github/workflows/release.yml`. The binaries are not signed, so macOS refuses a downloaded
 one until its quarantine mark is taken off:
 
