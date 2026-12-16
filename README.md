@@ -36,6 +36,17 @@ archives first:
 matches the server's size and date is skipped, so running it again is how to pick up a
 newer planet. Without the archives the map reads them from the server, as before.
 
+### Prebuilt binaries
+
+Publishing a release with a `v*` tag builds the app for Linux (x86_64), macOS (Apple
+silicon) and Windows (x86_64) and attaches the archives to it; see
+`.github/workflows/release.yml`. The binaries are not signed, so macOS refuses a downloaded
+one until its quarantine mark is taken off:
+
+```bash
+xattr -d com.apple.quarantine osm-sound-demo-slint
+```
+
 ### Prerequisites
 
 mln-rs is Rust, compiled from source with the rest of the app, so there is no native
