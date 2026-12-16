@@ -1534,7 +1534,7 @@ impl Engine {
                 size: MapSize::new(self.size.0, self.size.1),
                 ring: borrowed,
                 device,
-                // Skia draws on the very queue wgpu submits to, so a frame
+                // Slint draws on the very queue the map submits to, so a frame
                 // is drawn before the window samples it without the map
                 // waiting for the GPU: waiting held a frame at the window's
                 // full size to 60 fps where the FFI's Metal made 100.

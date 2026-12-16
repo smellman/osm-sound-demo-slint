@@ -81,8 +81,8 @@ cargo build --release --target=aarch64-apple-ios-sim
 The device builds the same way, with `--target=aarch64-apple-ios`; mln-rs is compiled for
 whichever triple is being built.
 
-The window is drawn with Skia over wgpu's Metal backend, as on macOS, so the map's frames
-are shared with it rather than read back — see [Shared frames](#shared-frames). Playing a
+The window is drawn with Skia over wgpu's Metal backend, so the map's frames are shared
+with it rather than read back — see [Shared frames](#shared-frames). Playing a
 track, the window showed:
 
 | Device | fps |
@@ -305,25 +305,33 @@ MP3 from archive.org ──► StreamingRead ──► rodio Decoder ──► d
 
 ### Window renderer
 
-On macOS the window is drawn with Slint's Skia renderer rather than its default, FemtoVG.
-FemtoVG draws through OpenGL there, which holds a 120 Hz display to 60: on an M2 Pro's
-built-in display, full screen and playing, FemtoVG showed 61–65 fps while the render
-thread finished 74–75, and Skia showed 72–76 of 72–77. Skia draws through wgpu's Metal
-backend, so the map's frames can be shared with it too; see [Shared frames](#shared-frames).
-Linux uses Skia for that reason alone; other platforms keep Slint's default.
-`SLINT_BACKEND=winit-femtovg` puts FemtoVG back to compare.
+On macOS and Linux the window is drawn with Slint's `femtovg-wgpu` renderer: FemtoVG
+drawing through wgpu — Metal on macOS, Vulkan on Linux — rather than through OpenGL, as it
+does by default. That lets the map's frames be shared with the window; see
+[Shared frames](#shared-frames). On macOS OpenGL also holds a 120 Hz display to 60: on an
+M2 Pro's built-in display, full screen and playing, FemtoVG on OpenGL showed 61–65 fps
+while the render thread finished 74–75. `SLINT_BACKEND=winit-femtovg` puts OpenGL back to
+compare.
+
+Both used Slint's Skia renderer before. On macOS the two are as fast as each other: full
+screen on the built-in display of a MacBook Pro, playing a track from Otherman, two runs of
+20 s each averaged 172.8 and 199.4 fps with Skia and 189.5 and 173.6 with `femtovg-wgpu`.
+
+iOS stays on Skia, through wgpu's Metal backend: Slint builds Skia in there whatever is
+asked for. Android is drawn with Skia too, the only renderer Slint has for it. Windows
+keeps Slint's default, FemtoVG on OpenGL.
 
 ### Shared frames
 
-On macOS, iOS and Linux the map's frames are not read back at all. Skia draws the window
+On macOS, iOS and Linux the map's frames are not read back at all. Slint draws the window
 through wgpu, mln-rs renders through wgpu as well, and so the map is handed the window's
 own device: it renders into a ring of five `wgpu::Texture`s made on that device, and each
 frame goes to Slint as a `slint::Image` as it is. There is nothing to export, import or
 copy, and no second device. The code is in `src/map/shared.rs` and `src/map/renderer.rs`.
 
 Until Slint has set the window's device up, and wherever the window is not drawn with wgpu
-(Android, or `OSM_SOUND_DEMO_READBACK=1`), the map renders on a wgpu device of its own and
-each frame is read back instead.
+(Android, Windows, or `OSM_SOUND_DEMO_READBACK=1`), the map renders on a wgpu device of
+its own and each frame is read back instead.
 
 On the built-in display of a MacBook Pro (1512x949 points at 2x, 120 Hz), full screen,
 playing a track from Otherman, the frame rate the window showed, averaged over 20 s:
@@ -346,9 +354,9 @@ Some details that cost time to find:
   them: the first frame failed wgpu's validation. `map_device_settings` in `src/app.rs`
   asks for WebGPU's own default limits instead, which is what mln-rs asks for when it makes
   a device of its own.
-- **No waiting for the GPU.** Skia submits to the very queue wgpu does, so a frame is drawn
-  before the window samples it without the map waiting for the GPU after each frame. Waiting
-  cost the difference between the two mln-rs rows above.
+- **No waiting for the GPU.** Slint submits to the very queue the map does, so a frame is
+  drawn before the window samples it without the map waiting for the GPU after each frame.
+  Waiting cost the difference between the two mln-rs rows above.
 - **A shown frame stays acquired.** The map never draws into a texture whose frame is
   acquired, so the UI holds each frame until the GPU has finished every draw that sampled
   it, through `Queue::on_submitted_work_done` registered after each draw. That callback
@@ -367,7 +375,7 @@ Some details that cost time to find:
 
 On Linux the window's device is Vulkan. On an AMD Barcelo integrated GPU (RADV) under
 Hyprland, full screen at 1920x1200 on AC power, playing a track from Otherman, the frame
-rate the window showed, averaged over 20 s:
+rate the window showed, averaged over 20 s, when Skia still drew the window:
 
 | Build | fps |
 | --- | --- |
