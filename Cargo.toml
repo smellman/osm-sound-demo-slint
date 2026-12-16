@@ -37,7 +37,7 @@ slint = "1.19.1"
 ureq = { version = "3", features = ["json"] }
 
 # MapLibre's renderer in Rust. Only its wgpu backend: it can draw on the very
-# device Slint's Skia draws the window with, so a frame reaches the screen
+# device Slint draws the window with, so a frame reaches the screen
 # without leaving the GPU (see "Shared frames"), and where the window is not
 # drawn with wgpu it draws on a wgpu device of its own and is read back.
 mln-rs = { version = "0.0.26", default-features = false, features = ["webgpu", "mlt", "sqlite-cache"] }
@@ -47,27 +47,28 @@ mln-rs = { version = "0.0.26", default-features = false, features = ["webgpu", "
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
 
-# Skia draws the window on macOS: FemtoVG goes through OpenGL there, which is
-# held to 60 Hz on a 120 Hz display. `app::run` selects it; see "Window
-# renderer" in the README. It draws through wgpu's Metal backend, and
+# FemtoVG draws the window on macOS through wgpu's Metal backend, not through
+# OpenGL as it does by default: that is held to 60 Hz on a 120 Hz display.
+# `app::run` selects it; see "Window renderer" in the README.
 # `unstable-wgpu-30` lets it take the map's frames as wgpu textures, rendered
 # on the same device — see "Shared frames". `unstable-winit-030` is for the
 # window's resize events, which the map has to stay off the device for.
 [target.'cfg(target_os = "macos")'.dependencies]
-slint = { version = "1.19.1", features = ["renderer-skia", "unstable-wgpu-30", "unstable-winit-030"] }
+slint = { version = "1.19.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "unstable-winit-030"] }
 
-# Skia draws the window on Linux as well, and `unstable-wgpu-30` lets it take
+# FemtoVG draws the window through wgpu on Linux as well, and `unstable-wgpu-30` lets it take
 # the map's frames as wgpu textures: the map renders on the window's own
 # device, so nothing is read back. See "Shared frames" in the README.
 [target.'cfg(target_os = "linux")'.dependencies]
-slint = { version = "1.19.1", features = ["renderer-skia", "unstable-wgpu-30", "unstable-winit-030"] }
+slint = { version = "1.19.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "unstable-winit-030"] }
 
 # The audio session iOS needs before it will make a sound. cpal pulls this crate
 # in already but never sets a category or activates the session, so the app does
 # it; see the `session` module in src/audio.rs.
 [target.'cfg(target_os = "ios")'.dependencies]
-# Skia over wgpu's Metal backend, as on macOS, so the map's frames are shared
-# with the window rather than read back.
+# Skia over wgpu's Metal backend, so the map's frames are shared with the
+# window rather than read back. Slint builds Skia in on iOS whatever is asked
+# for, so FemtoVG would only come on top of it.
 slint = { version = "1.19.1", features = ["renderer-skia", "unstable-wgpu-30", "unstable-winit-030"] }
 objc2-avf-audio = { version = "0.3", features = ["AVAudioSession", "AVAudioSessionTypes"] }
 # Handing a URL to Safari, which on iOS is UIKit's job rather than a subprocess'.

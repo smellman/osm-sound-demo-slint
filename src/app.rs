@@ -1299,11 +1299,18 @@ fn step_track(ui: &AppWindow, state: &Rc<RefCell<State>>, delta: isize) {
     }
 }
 
-/// Draws the window with Skia on macOS and iOS: on macOS FemtoVG's OpenGL keeps
-/// a 120 Hz display at 60. It draws through wgpu's Metal backend, so the map's
+/// The Slint renderer that draws the window. All of them draw through wgpu;
+/// FemtoVG's default, OpenGL, keeps a 120 Hz display at 60 on macOS. iOS stays
+/// on Skia, which Slint builds in there whatever is asked for.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const WINDOW_RENDERER: &str = "femtovg-wgpu";
+#[cfg(target_os = "ios")]
+const WINDOW_RENDERER: &str = "skia";
+
+/// Draws the window through wgpu's Metal backend on macOS and iOS, so the map's
 /// frames can be shown as textures instead of read back — see "Shared frames"
-/// in the README. `OSM_SOUND_DEMO_READBACK` keeps Skia but reads frames back,
-/// to compare; `SLINT_BACKEND` overrides the lot.
+/// in the README. `OSM_SOUND_DEMO_READBACK` keeps the renderer but reads frames
+/// back, to compare; `SLINT_BACKEND` overrides the lot.
 ///
 /// Returns whether the map should share its frames with the window rather than
 /// have them read back.
@@ -1312,7 +1319,7 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     if std::env::var_os("SLINT_BACKEND").is_some() {
         return Ok(false);
     }
-    let selector = slint::BackendSelector::new().renderer_name("skia".to_owned());
+    let selector = slint::BackendSelector::new().renderer_name(WINDOW_RENDERER.to_owned());
     if std::env::var_os("OSM_SOUND_DEMO_READBACK").is_none() {
         let mut settings = map_device_settings();
         settings.backends = slint::wgpu_30::wgpu::Backends::METAL;
@@ -1324,16 +1331,16 @@ fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     selector.select().map(|()| false)
 }
 
-/// Draws the window with Skia on Linux too. It draws through wgpu's Vulkan
-/// backend, so the map's frames can be shown as textures instead of read back
-/// — see "Shared frames" in the README. `OSM_SOUND_DEMO_READBACK` keeps Skia
-/// but reads frames back, to compare; `SLINT_BACKEND` overrides the lot.
+/// Draws the window through wgpu's Vulkan backend on Linux, so the map's frames
+/// can be shown as textures instead of read back — see "Shared frames" in the
+/// README. `OSM_SOUND_DEMO_READBACK` keeps the renderer but reads frames back,
+/// to compare; `SLINT_BACKEND` overrides the lot.
 #[cfg(target_os = "linux")]
 fn select_window_renderer() -> Result<bool, slint::PlatformError> {
     if std::env::var_os("SLINT_BACKEND").is_some() {
         return Ok(false);
     }
-    let selector = slint::BackendSelector::new().renderer_name("skia".to_owned());
+    let selector = slint::BackendSelector::new().renderer_name(WINDOW_RENDERER.to_owned());
     if std::env::var_os("OSM_SOUND_DEMO_READBACK").is_none() {
         let mut settings = map_device_settings();
         settings.backends = slint::wgpu_30::wgpu::Backends::VULKAN;
