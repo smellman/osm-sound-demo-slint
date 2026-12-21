@@ -197,6 +197,7 @@ export component AppWindow inherits Window {
     callback volume-changed(/* 0.0 - 1.0 */ float);
     callback open-release();
     callback open-project();
+    callback clear-map-cache();
     callback locate-me();
     callback toggle-vj();
     callback toggle-wave();
@@ -413,6 +414,18 @@ export component AppWindow inherits Window {
                         text: "Source on GitHub";
                         clicked => {
                             root.open-project();
+                        }
+                    }
+
+                    // The cache keeps parts of the map's archives, which the
+                    // server replaces weekly; see src/map/cache.rs.
+                    Button {
+                        x: 224px;
+                        y: about-text.preferred-height + 24px;
+                        width: 200px;
+                        text: "Clear Map Cache";
+                        clicked => {
+                            root.clear-map-cache();
                         }
                     }
                 }

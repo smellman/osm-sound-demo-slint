@@ -67,6 +67,42 @@ fn asset_root() -> Option<&'static str> {
     }
 }
 
+/// Whether the bundled style's archive at `path`, below `pmtiles://asset://`,
+/// has been downloaded.
+fn archive_is_local(path: &str) -> bool {
+    asset_root().is_some_and(|root| Path::new(root).join(path).is_file())
+}
+
+/// The bundled style's archives as `(path below asset://, name)`.
+fn bundled_archives(style: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(sources) = style["sources"].as_object() else {
+        return Vec::new();
+    };
+    sources
+        .values()
+        .filter_map(|source| source["url"].as_str()?.strip_prefix(LOCAL_PMTILES))
+        .map(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            (path.to_owned(), name.to_owned())
+        })
+        .collect()
+}
+
+/// The URLs of the archives the bundled style reads over the network: those
+/// that have not been downloaded.
+fn remote_archives() -> Vec<String> {
+    let style: serde_json::Value =
+        serde_json::from_str(BUNDLED_STYLE).expect("the bundled style is valid JSON");
+    let http = REMOTE_PMTILES
+        .strip_prefix("pmtiles://")
+        .expect("the remote archives' URL is a pmtiles one");
+    bundled_archives(&style)
+        .into_iter()
+        .filter(|(path, _)| !archive_is_local(path))
+        .map(|(_, name)| format!("{http}{name}"))
+        .collect()
+}
+
 /// The bundled style, each local archive that has not been downloaded pointed
 /// back at the server. Checked on every load, so archives that arrive while
 /// the app runs are used from the next style load on.
@@ -81,8 +117,7 @@ fn bundled_style() -> String {
             else {
                 continue;
             };
-            let local = asset_root().is_some_and(|root| Path::new(root).join(path).is_file());
-            if !local {
+            if !archive_is_local(path) {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 source["url"] = format!("{REMOTE_PMTILES}{name}").into();
             }
@@ -333,6 +368,8 @@ enum Command {
     /// Cut the buildings into rings around this centre, longitude first,
     /// instead of into height slices; `None` goes back to the slices.
     Wave(Option<(f64, f64)>),
+    /// Delete the tile cache and start the map over without it.
+    ClearCache,
     /// The window's device, which the map renders on from now on.
     #[cfg(shared_frames)]
     Gpu(super::shared::Gpu),
@@ -618,6 +655,11 @@ impl MapLibre {
 
     pub fn load_style(&mut self, style_url: &str) {
         self.send(Command::Style(style_url.to_owned()));
+    }
+
+    /// Deletes the tile cache and reloads the map without it.
+    pub fn clear_cache(&mut self) {
+        self.send(Command::ClearCache);
     }
 
     pub fn resize(&mut self, size: Size) {
@@ -1158,6 +1200,23 @@ impl Engine {
                     self.mark_dirty();
                 }
             }
+            Command::ClearCache => {
+                // The map and its context go first: they hold the database
+                // open, and the archives' headers and directories in memory.
+                self.map = None;
+                self.context = None;
+                super::cache::clear(&super::cache::path());
+                self.applied = [None; SLICES];
+                self.applied_light = None;
+                self.applied_palette = None;
+                self.applied_layout = None;
+                self.attribution = None;
+                self.attribution_attempts = 0;
+                // A flight dies with the map; the next frame tells the UI.
+                self.flight_id = None;
+                self.pending_fly = None;
+                self.request_camera_report();
+            }
             Command::Style(url) => {
                 if self.style_url.as_deref() != Some(url.as_str()) {
                     self.style_url = Some(url);
@@ -1605,10 +1664,15 @@ impl Engine {
     /// render target.
     fn ensure_map(&mut self) -> Option<()> {
         if self.context.is_none() {
+            // A style of one's own may read anything; only the bundled one's
+            // archives are known.
+            if self.style_url.is_none() {
+                super::cache::check(&super::cache::path(), &remote_archives());
+            }
             let options = ContextOptions {
                 // `None` is the platform's default: the APK's assets on Android.
                 asset_path: asset_root().map(PathBuf::from),
-                cache_path: Some(cache_path()),
+                cache_path: Some(super::cache::path()),
                 ..Default::default()
             };
             match mln_rs::context(&options) {
@@ -2110,10 +2174,6 @@ fn hsl_to_hex(h: f64, s: f64, l: f64) -> String {
     let m = l - c / 2.0;
     let to_byte = |v: f64| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     format!("#{:02x}{:02x}{:02x}", to_byte(r), to_byte(g), to_byte(b))
-}
-
-fn cache_path() -> PathBuf {
-    std::env::temp_dir().join("osm-sound-demo-slint-tiles.sqlite")
 }
 
 fn safe_size(size: Size) -> (u32, u32) {

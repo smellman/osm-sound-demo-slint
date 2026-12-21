@@ -523,6 +523,26 @@ window from about 100 fps to about 200; see [Shared frames](#shared-frames).
 `lod_zoom_shift` is left at mln-rs's default.
 
 
+### Tile cache
+
+mln-rs caches what it fetches in a SQLite database in the system's temporary directory,
+`osm-sound-demo-slint-tiles.sqlite`. An archive read over the network is cached as byte
+ranges of its URL. tile.openstreetmap.jp replaces its archives every week under the same
+URLs, and every offset in the new one means something else. The server sends no lifetime,
+so a stale range is still used while it is revalidated, and a cache filled before the
+update ends up holding parts of both archives. On an iPad mini, the header of
+`planet.pmtiles` came from one week's archive and its directories from the next, and the
+map drew nothing.
+
+So before the map opens the cache, the app asks the server for each remote archive's ETag
+and clears the cache when one has changed since it was filled. The ETags are kept beside
+the cache, in `osm-sound-demo-slint-tiles.versions.json`, and a cache without that file is
+cleared as well. Offline, the check gives up after 3 seconds and the cache stays. The
+check is skipped for a style from `MAPLIBRE_STYLE_URL`. **Clear Map Cache** in the About
+panel clears it by hand and reloads the map. Clearing deletes only the cache's own files;
+the archives under `pmtiles/` are read in place, never cached, and never deleted. The code
+is in `src/map/cache.rs`.
+
 ### Differences from the web demo
 
 Some of these are deliberate, some are limits of the current Rust bindings.

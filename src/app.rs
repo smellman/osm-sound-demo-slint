@@ -913,6 +913,18 @@ fn connect_transport(ui: &AppWindow, state: &Rc<RefCell<State>>) {
 
     ui.on_open_project(|| open_in_browser(PROJECT_URL));
 
+    ui.on_clear_map_cache({
+        let ui_handle = ui.as_weak();
+        let state = Rc::clone(state);
+        move || {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            state.borrow().map.borrow_mut().clear_cache();
+            notify(&ui, "Map cache cleared; reloading the map");
+        }
+    });
+
     ui.on_face_button({
         let ui_handle = ui.as_weak();
         let state = Rc::clone(state);

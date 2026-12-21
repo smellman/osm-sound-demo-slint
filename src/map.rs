@@ -10,6 +10,7 @@ use crate::MapAdapter;
 
 // The style's glyphs and sprite, compiled in.
 mod bundled;
+mod cache;
 mod renderer;
 #[cfg(shared_frames)]
 mod shared;
