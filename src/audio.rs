@@ -422,33 +422,62 @@ impl Analyzer {
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Owns the output device and the playback queue.
-pub struct AudioPlayer {
+/// The output device and the playback queue on it.
+struct Output {
     // Playback stops as soon as the device sink is dropped.
     _sink: MixerDeviceSink,
     player: Player,
+}
+
+/// Owns the output device and the playback queue.
+///
+/// The device may not open: on macOS, AirPods in a call on another device
+/// refuse it, and so can a display's audio while the display sleeps. The
+/// player is made without one then, and the rest of the app — the map, VJ
+/// mode — goes on; every play tries the device again.
+pub struct AudioPlayer {
+    output: Option<Output>,
+    /// Applied to the device whenever it opens.
+    volume: f32,
     spectrum: Arc<Spectrum>,
 }
 
 impl AudioPlayer {
-    pub fn new() -> Result<(Self, Analyzer), Error> {
-        // Before the device is opened, so the output unit is built against the
-        // session this app wants rather than the default one.
-        session::playback();
-        let mut sink = DeviceSinkBuilder::open_default_sink()?;
-        // Quitting drops this on purpose; rodio's warning about it is noise.
-        sink.log_on_drop(false);
-        let player = Player::connect_new(sink.mixer());
+    /// Makes the player without opening the device; [`open_output`] does.
+    ///
+    /// [`open_output`]: Self::open_output
+    pub fn new() -> (Self, Analyzer) {
         let spectrum = Arc::new(Spectrum::new());
         let analyzer = Analyzer::new(Arc::clone(&spectrum));
-        Ok((
+        (
             Self {
-                _sink: sink,
-                player,
+                output: None,
+                volume: 1.0,
                 spectrum,
             },
             analyzer,
-        ))
+        )
+    }
+
+    /// Opens the system's default output device, unless it is open already.
+    pub fn open_output(&mut self) -> Result<(), Error> {
+        if self.output.is_some() {
+            return Ok(());
+        }
+        // Before the device is opened, so the output unit is built against the
+        // session this app wants rather than the default one.
+        session::playback();
+        let mut sink = DeviceSinkBuilder::open_default_sink()
+            .map_err(|error| format!("the audio output could not be opened ({error})"))?;
+        // Quitting drops this on purpose; rodio's warning about it is noise.
+        sink.log_on_drop(false);
+        let player = Player::connect_new(sink.mixer());
+        player.set_volume(self.volume);
+        self.output = Some(Output {
+            _sink: sink,
+            player,
+        });
+        Ok(())
     }
 
     /// Replaces whatever is queued with the given stream and starts it.
@@ -458,7 +487,8 @@ impl AudioPlayer {
     /// the stream, which on a partially arrived download means blocking until
     /// the whole track is in — exactly what streaming is meant to avoid. The
     /// declared length is still passed on, so duration is known without it.
-    pub fn play(&self, stream: StreamingRead) -> Result<(), Error> {
+    pub fn play(&mut self, stream: StreamingRead) -> Result<(), Error> {
+        self.open_output()?;
         self.stop();
         let byte_len = stream.byte_len();
         let mut builder = DecoderBuilder::new().with_hint("mp3").with_data(stream);
@@ -474,7 +504,8 @@ impl AudioPlayer {
     /// Replaces whatever is queued with a file on disk and starts it. Local
     /// Music's tracks, which are all there from the start, so unlike a stream
     /// the decoder may seek.
-    pub fn play_file(&self, path: &Path) -> Result<(), Error> {
+    pub fn play_file(&mut self, path: &Path) -> Result<(), Error> {
+        self.open_output()?;
         self.stop();
         let file = File::open(path)?;
         let byte_len = file.metadata()?.len();
@@ -488,24 +519,36 @@ impl AudioPlayer {
         Ok(())
     }
 
+    /// Queues `source` and starts it. Only called once the device is open.
     fn start(&self, source: impl Source + Send + 'static) {
-        self.player
-            .append(Tap::new(source, Arc::clone(&self.spectrum)));
-        self.player.play();
+        if let Some(output) = &self.output {
+            output
+                .player
+                .append(Tap::new(source, Arc::clone(&self.spectrum)));
+            output.player.play();
+        }
     }
 
     pub fn stop(&self) {
-        self.player.clear();
+        if let Some(output) = &self.output {
+            output.player.clear();
+        }
         self.spectrum.clear();
     }
 
-    pub fn set_volume(&self, volume: f32) {
-        self.player.set_volume(volume);
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        if let Some(output) = &self.output {
+            output.player.set_volume(volume);
+        }
     }
 
-    /// True once the queued track has played to its end.
+    /// True once the queued track has played to its end, or when nothing can
+    /// play because the device is not open.
     pub fn finished(&self) -> bool {
-        self.player.empty()
+        self.output
+            .as_ref()
+            .is_none_or(|output| output.player.empty())
     }
 }
 
@@ -935,7 +978,7 @@ mod tests {
             eprintln!("input: {input}");
         }
 
-        let (player, mut analyzer) = AudioPlayer::new().expect("opening the audio device");
+        let (player, mut analyzer) = AudioPlayer::new();
         // `OSM_SOUND_DEMO_INPUT` picks the device, as it does in the app.
         let wanted = std::env::var("OSM_SOUND_DEMO_INPUT").ok();
         let vj = player
