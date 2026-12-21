@@ -299,7 +299,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     map.borrow().attach_window(ui.window());
     #[cfg(shared_frames)]
     filter_window_events(&ui, full_screen, map.borrow().pause_for_resize());
-    let (audio, analyzer) = AudioPlayer::new().map_err(|e| format!("audio device: {e}"))?;
+    // A device that will not open is not fatal: the map and VJ mode work
+    // without one, and ▶ tries it again. See `AudioPlayer`.
+    let (mut audio, analyzer) = AudioPlayer::new();
+    let audio_failure = audio.open_output().err();
 
     let now = Instant::now();
     let state = Rc::new(RefCell::new(State {
@@ -342,6 +345,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect_tick(&ui, &state);
     load_release_list(&ui);
     load_library(&ui);
+    if let Some(error) = audio_failure {
+        eprintln!("{error}");
+        notify(&ui, no_output_message(&*error));
+    }
 
     ui.run()?;
 
@@ -1191,7 +1198,27 @@ fn refresh_title(ui: &AppWindow) {
 /// A worker thread opens the stream and waits only for the first few
 /// kilobytes, then hands the reader to the UI thread, which owns the player.
 /// The rest of the track keeps arriving while it plays.
+/// What to tell the user when the audio output will not open.
+fn no_output_message(error: &dyn std::error::Error) -> String {
+    format!(
+        "No sound: {error}. Check the sound output in the system settings, then press ▶ to try again."
+    )
+}
+
 fn start(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    // Before anything is downloaded: without a device there is nothing to
+    // play it on.
+    let opened = state.borrow_mut().audio.open_output();
+    if let Err(error) = opened {
+        let message = no_output_message(&*error);
+        eprintln!("{message}");
+        stop(ui, state);
+        // Kept in the track title as well, as a failed track's message is:
+        // the status line lets go of a notice after a few seconds.
+        ui.set_track_title(message.clone().into());
+        notify(ui, message);
+        return;
+    }
     if state.borrow().source == Source::Local {
         start_local(ui, state);
         return;
