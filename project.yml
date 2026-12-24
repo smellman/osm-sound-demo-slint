@@ -18,7 +18,7 @@ targets:
             # The app's version, kept the same as `version` in Cargo.toml by
             # hand: xcodegen does not read Cargo.toml. Quoted so YAML keeps
             # it a string.
-            CFBundleShortVersionString: "0.1.5"
+            CFBundleShortVersionString: "0.1.6"
             # The map runs edge to edge, so the clock and battery are in the
             # way. UIViewControllerBasedStatusBarAppearance has to go off as
             # well, or iOS asks the view controller instead and ignores this.
