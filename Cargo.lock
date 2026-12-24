@@ -4740,7 +4740,7 @@ dependencies = [
 
 [[package]]
 name = "osm-sound-demo-slint"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gilrs",
  "jni 0.22.4",
